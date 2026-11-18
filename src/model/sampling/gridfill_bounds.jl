@@ -1,4 +1,4 @@
-using LinearAlgebra, Random, Statistics, JuMP
+using LinearAlgebra, Random, Statistics, JuMP, Distributed, SharedArrays
 
 #==========================================================================================
 
@@ -25,9 +25,11 @@ never used as a label. The midpoint (f = 0.5) is kept as a lineage column.
 
 ==========================================================================================#
 
-mutable struct CutBank
-    a::Vector{Vector{Float64}}     # per group (scenario × block): cut intercepts, $
-    G::Vector{Matrix{Float64}}     # per group: d × n_g cut gradients, $/MW
+# V, M are Vector/Matrix for a bank built on this process, or views into shared memory for a
+# read-only bank on a worker (local_cut_bank).
+mutable struct CutBank{V<:AbstractVector{Float64}, M<:AbstractMatrix{Float64}}
+    a::Vector{V}                   # per group (scenario × block): cut intercepts, $
+    G::Vector{M}                   # per group: d × n_g cut gradients, $/MW
     n_blocks::Int                  # B; there are S·B groups, g = s + (b−1)·S
 end
 
@@ -36,6 +38,45 @@ CutBank(S::Int, d::Int; n_blocks::Int = 1) = CutBank([Float64[] for _ in 1:S*n_b
 
 n_cuts(cb::CutBank) = sum(length, cb.a)
 n_scenarios(cb::CutBank) = length(cb.a) ÷ cb.n_blocks
+cut_dimension(cb::CutBank) = size(cb.G[1], 1)
+
+#---- One copy of a cut bank for every worker on this machine ------------------------------
+# Sending a CutBank to each worker copies it once per worker: at 16 zones the pruned GridFill
+# bank was ~3 GB (1M cuts × 373 capacities), × 64 workers ≈ 195 GB, which OOM-killed a run.
+# A SharedCutBank holds every group's cuts in one shared-memory segment, column-concatenated
+# in group order; serializing it to a worker sends only the handle, and each process maps the
+# same pages. All pids must be on this machine (Distributed `-p` workers are).
+struct SharedCutBank
+    a::SharedVector{Float64}       # all intercepts, group by group
+    G::SharedMatrix{Float64}       # d × (total cuts) gradients, same order
+    offsets::Vector{Int}           # group g's cuts are columns offsets[g]+1 : offsets[g+1]
+    n_blocks::Int
+end
+
+function SharedCutBank(cb::CutBank, pids::AbstractVector{<:Integer})
+    offsets = cumsum([0; length.(cb.a)])
+    procs_ = unique([myid(); pids])
+    a = SharedVector{Float64}(offsets[end]; pids = procs_)
+    G = SharedMatrix{Float64}(cut_dimension(cb), offsets[end]; pids = procs_)
+    for g in eachindex(cb.a)
+        cols = offsets[g]+1:offsets[g+1]
+        a[cols] = cb.a[g]
+        G[:, cols] = cb.G[g]
+    end
+    return SharedCutBank(a, G, offsets, cb.n_blocks)
+end
+
+# A CutBank of views into the shared segment (no copy), on whichever process calls it. Read only:
+# add_final_solve!/add_pool_cuts! would replace the views with private matrices.
+function local_cut_bank(sb::SharedCutBank)
+    a, G = sdata(sb.a), sdata(sb.G)
+    groups = [sb.offsets[g]+1:sb.offsets[g+1] for g in 1:length(sb.offsets)-1]
+    return CutBank([view(a, cols) for cols in groups], [view(G, :, cols) for cols in groups], sb.n_blocks)
+end
+
+# Unmap the segment on this process now instead of at its next GC. Other processes keep their
+# mappings until they drop their references and collect.
+release!(sb::SharedCutBank) = (finalize(sb.a); finalize(sb.G); nothing)
 
 # One cut per subproblem from a solve at fs.x (only solves with gradients and all scenarios optimal)
 function add_final_solve!(cb::CutBank, fs)

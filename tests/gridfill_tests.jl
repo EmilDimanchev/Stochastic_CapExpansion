@@ -255,6 +255,19 @@ end
             @test [r.cell for r in par] == [r.cell for r in serial]
             @test all(r1.status == r2.status && r1.tri == r2.tri && r1.W ≈ r2.W for (r1, r2) in zip(par, serial))
             @test all(remotecall_fetch(() -> GRIDFILL_WORKER_CTX[] === nothing, pid) for pid in workers())
+
+            # The cut bank reaches the workers as one shared copy, read back exactly
+            cb = ctx.cuts
+            shared = SharedCutBank(cb, workers())
+            try
+                local_cb = local_cut_bank(shared)
+                @test n_cuts(local_cb) == n_cuts(cb) && local_cb.n_blocks == cb.n_blocks
+                @test all(local_cb.a[g] == cb.a[g] && local_cb.G[g] == cb.G[g] for g in eachindex(cb.a))
+                Y = permutedims(ctx.X[1:5, :])
+                @test all(remotecall_fetch(sb -> cut_values(local_cut_bank(sb), Y), pid, shared) == cut_values(cb, Y) for pid in workers())
+            finally
+                release!(shared)
+            end
         finally
             isempty(added) || rmprocs(added)
         end

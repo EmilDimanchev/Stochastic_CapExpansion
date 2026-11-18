@@ -187,7 +187,7 @@ function run_gridfill_sampling!(bank::AbstractVector, cut_pool, MP, SPs, inputs:
         Xref = hcat(permutedims(X), random_parent_blends(X, tuning.prune_blends, Xoshiro(hash((seed, rnd)))))
         ctx = GridFillContext(solves, prune_cuts(cuts, Xref), anchors, α, g; aim_frac = [aim_frac.ev, aim_frac.cvar], aim_margin = aim_margin)
         log_memory_status("GridFill round $rnd: before candidates ($(length(solves)) solved plans, $(length(open_cells)) open cells, $(n_cuts(ctx.cuts)) of $(n_cuts(cuts)) cuts after pruning)")
-        t_cand = @elapsed results = run_candidate_stage(ctx, open_cells, tuning, n_keep, seed, rnd; parallel = parallel)
+        t_cand = @elapsed results = run_candidate_stage(ctx, open_cells, tuning, n_keep, seed, rnd; parallel = parallel, log_memory = true)
         max_valid = maximum((r.n_valid for r in results); init = 0)
         log_memory_status("GridFill round $rnd: after candidates (largest valid-blend count per cell $max_valid)")
         mark_outside_hull!(state, results)

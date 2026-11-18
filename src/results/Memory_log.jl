@@ -13,7 +13,8 @@ The line holds:
   - main process: current resident memory (RSS), its peak so far, and the Julia GC heap still in use (live)
   - workers: total and largest RSS and live heap, with the pid of the largest, and the largest peak RSS
     so far (a stage's peak only shows up here, since the checkpoints run between stages)
-  - free memory on the machine (Sys.free_memory; under Slurm this is the node, not the job's limit)
+  - the job's memory use and limit, from its cgroup (job_memory; under Slurm this is what the OOM
+    killer compares), or, where there is no cgroup limit (laptop), free memory on the machine
   - main process GC time: cumulative, and its share of the wall time since the previous checkpoint
 
 RSS is read from /proc/self/statm (Linux). Elsewhere (macOS) it falls back to Sys.maxrss(),
@@ -39,6 +40,50 @@ function process_memory()
 end
 
 gigabytes(bytes::Real) = bytes / 1024^3
+
+# (current, limit, path) in bytes for the cgroup that limits this process's memory, or nothing
+# when there is none (macOS, no limit set). Slurm puts the job in a cgroup whose limit is what the
+# OOM killer enforces; Sys.free_memory() is the whole node and says nothing about it. The limit
+# can sit on any ancestor of the process's own cgroup (Slurm sets it on the job, the process is in
+# a step/task below it), so this walks up and takes the ancestor with the smallest limit, and that
+# ancestor's usage. Reads cgroup v2 (RHEL 9, Della); falls back to the v1 memory controller.
+function job_memory(; cgroup_root::AbstractString = "/sys/fs/cgroup", self_cgroup::AbstractString = "/proc/self/cgroup")
+    try
+        return _job_memory(cgroup_root, self_cgroup)
+    catch
+        return nothing    # a checkpoint must never fail the run
+    end
+end
+
+function _job_memory(cgroup_root, self_cgroup)
+    isfile(self_cgroup) || return nothing
+    lines = readlines(self_cgroup)
+    v2 = findfirst(l -> startswith(l, "0::"), lines)
+    v1 = findfirst(l -> occursin(r"^\d+:([^:]*,)?memory(,[^:]*)?:", l), lines)
+    if v2 !== nothing && isfile(joinpath(cgroup_root, "cgroup.controllers"))
+        base, rel = cgroup_root, split(lines[v2], ':'; limit = 3)[3]
+        cur_file, max_file = "memory.current", "memory.max"
+    elseif v1 !== nothing
+        base, rel = joinpath(cgroup_root, "memory"), split(lines[v1], ':'; limit = 3)[3]
+        cur_file, max_file = "memory.usage_in_bytes", "memory.limit_in_bytes"
+    else
+        return nothing
+    end
+    best = nothing
+    dir = rstrip(joinpath(base, lstrip(rel, '/')), '/')
+    while true
+        lim = tryparse(Int, strip(something(tryread_string(joinpath(dir, max_file)), "")))   # "max" (v2 unlimited) -> nothing
+        cur = tryparse(Int, strip(something(tryread_string(joinpath(dir, cur_file)), "")))
+        if lim !== nothing && cur !== nothing && lim < 2^60 && (best === nothing || lim < best.limit)   # v1 "unlimited" is ~2^63
+            best = (current = cur, limit = lim, path = dir)
+        end
+        (dir == rstrip(base, '/') || length(dir) <= length(base)) && break
+        dir = dirname(dir)
+    end
+    return best
+end
+
+tryread_string(path) = isfile(path) ? read(path, String) : nothing
 
 # Memory of every worker, gathered in parallel. Empty when there are no workers.
 function worker_memory()
@@ -77,11 +122,13 @@ function log_memory_status(label::AbstractString; include_workers::Bool = true)
                               length(pids), peak_tag(mems[i]), gigabytes(w_rss_total), gigabytes(w_rss_max), w_rss_pid,
                               gigabytes(w_peak_max), gigabytes(w_live_total), gigabytes(w_live_max)))
     end
-    push!(parts, @sprintf("free %.1f GB", gigabytes(Sys.free_memory())))
+    job = job_memory()
+    push!(parts, job === nothing ? @sprintf("free %.1f GB", gigabytes(Sys.free_memory())) :
+                                   @sprintf("job %.1f of %.1f GB", gigabytes(job.current), gigabytes(job.limit)))
     push!(parts, isnan(gc_share) ? @sprintf("main GC %.1f s total", gc_ns / 1e9) :
                                    @sprintf("main GC %.1f s total, %.0f%% of the last %.0f s", gc_ns / 1e9, 100 * gc_share, since_s))
     @info(join(parts, "|"))
     flush(stdout); flush(stderr)
-    return (main = main, workers = mems, pids = pids, worker_rss_total = w_rss_total, worker_rss_max = w_rss_max,
+    return (main = main, workers = mems, pids = pids, job = job, worker_rss_total = w_rss_total, worker_rss_max = w_rss_max,
             worker_rss_max_pid = w_rss_pid, worker_live_total = w_live_total, worker_live_max = w_live_max, gc_share = gc_share)
 end

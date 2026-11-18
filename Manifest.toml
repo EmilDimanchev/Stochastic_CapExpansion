@@ -2,7 +2,7 @@
 
 julia_version = "1.9.1"
 manifest_format = "2.0"
-project_hash = "7246680a22be66b687557f2151647f130a9543f0"
+project_hash = "24a59026006abac164b016e70b65ce68bf783308"
 
 [[deps.AMD]]
 deps = ["LinearAlgebra", "SparseArrays", "SuiteSparse_jll"]

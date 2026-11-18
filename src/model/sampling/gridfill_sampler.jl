@@ -312,20 +312,30 @@ end
 #---- Step 2, distributed: one remotecall per worker over a static slice of the cells -------
 # The context lives in a worker global for the duration of one round and is cleared right
 # after, so nothing accumulates across rounds (no pmap / closures holding on to it).
+# The cut bank is by far the largest part of the context (GB at 16 zones), so it goes through
+# one shared-memory copy (SharedCutBank) and the rest of the context is sent without it.
 const GRIDFILL_WORKER_CTX = Ref{Any}(nothing)
 
-_set_gridfill_ctx!(ctx) = (GRIDFILL_WORKER_CTX[] = ctx; nothing)
+# The same context with another cut bank
+with_cuts(ctx::GridFillContext, cuts::CutBank) =
+    GridFillContext((f === :cuts ? cuts : getfield(ctx, f) for f in fieldnames(GridFillContext))...)
+
+_set_gridfill_ctx!(ctx, shared::SharedCutBank) = (GRIDFILL_WORKER_CTX[] = with_cuts(ctx, local_cut_bank(shared)); nothing)
 _clear_gridfill_ctx!() = (GRIDFILL_WORKER_CTX[] = nothing; nothing)
 _gridfill_cells_on_worker(cells, tuning, n_keep, seed, rnd) = [cell_candidates(GRIDFILL_WORKER_CTX[], c, tuning, n_keep, seed, rnd) for c in cells]
 
-function run_candidate_stage(ctx::GridFillContext, cells::Vector{Tuple{Int,Int}}, tuning, n_keep::Int, seed::Integer, rnd::Integer; parallel::Bool = nworkers() > 0 && workers() != [myid()])
+function run_candidate_stage(ctx::GridFillContext, cells::Vector{Tuple{Int,Int}}, tuning, n_keep::Int, seed::Integer, rnd::Integer;
+                             parallel::Bool = nworkers() > 0 && workers() != [myid()], log_memory::Bool = false)
     parallel || return [cell_candidates(ctx, c, tuning, n_keep, seed, rnd) for c in cells]
     pids = workers()
     out = Vector{Vector{GridFillCellResult}}(undef, length(pids))
+    shared = SharedCutBank(ctx.cuts, pids)
+    ctx_light = with_cuts(ctx, CutBank(n_scenarios(ctx.cuts), cut_dimension(ctx.cuts); n_blocks = ctx.cuts.n_blocks))
     try
         @sync for pid in pids
-            @async remotecall_wait(_set_gridfill_ctx!, pid, ctx)
+            @async remotecall_wait(_set_gridfill_ctx!, pid, ctx_light, shared)
         end
+        log_memory && log_memory_status("GridFill round $rnd: context on workers ($(n_cuts(ctx.cuts)) cuts in one shared copy)")
         @sync for (w, pid) in enumerate(pids)
             @async out[w] = remotecall_fetch(_gridfill_cells_on_worker, pid, cells[w:length(pids):end], tuning, n_keep, seed, rnd)
         end
@@ -333,6 +343,7 @@ function run_candidate_stage(ctx::GridFillContext, cells::Vector{Tuple{Int,Int}}
         @sync for pid in pids
             @async remotecall_wait(_clear_gridfill_ctx!, pid)
         end
+        release!(shared)
         @everywhere GC.gc()
     end
     results = reduce(vcat, out)

@@ -54,6 +54,36 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
         end
     end
 
+    @testset "Job memory from a fake cgroup tree" begin
+        root = mktempdir()
+        # cgroup v2, Slurm-like: the limit is on the job, the process sits in a task below it
+        job = joinpath(root, "system.slice", "slurmstepd.scope", "job_1")
+        task = joinpath(job, "step_batch", "user", "task_0")
+        mkpath(task)
+        write(joinpath(root, "cgroup.controllers"), "cpu memory\n")
+        write(joinpath(job, "memory.max"), "737726054400\n"); write(joinpath(job, "memory.current"), "438086664192\n")
+        write(joinpath(task, "memory.max"), "max\n");         write(joinpath(task, "memory.current"), "400000000000\n")
+        self = joinpath(root, "self_cgroup"); write(self, "0::/system.slice/slurmstepd.scope/job_1/step_batch/user/task_0\n")
+        m = job_memory(; cgroup_root = root, self_cgroup = self)
+        @test m.limit == 737726054400 && m.current == 438086664192 && m.path == job
+        # A tighter limit lower down wins
+        write(joinpath(task, "memory.max"), "500000000000\n")
+        @test job_memory(; cgroup_root = root, self_cgroup = self).limit == 500000000000
+        # No limit anywhere, or no cgroup file: nothing
+        write(joinpath(task, "memory.max"), "max\n"); write(joinpath(job, "memory.max"), "max\n")
+        @test job_memory(; cgroup_root = root, self_cgroup = self) === nothing
+        @test job_memory(; cgroup_root = root, self_cgroup = joinpath(root, "missing")) === nothing
+
+        # cgroup v1 memory controller
+        root1 = mktempdir()
+        j1 = joinpath(root1, "memory", "slurm", "uid_1", "job_2"); mkpath(joinpath(j1, "step_batch"))
+        write(joinpath(j1, "memory.limit_in_bytes"), "1073741824\n"); write(joinpath(j1, "memory.usage_in_bytes"), "536870912\n")
+        write(joinpath(j1, "step_batch", "memory.limit_in_bytes"), "9223372036854771712\n"); write(joinpath(j1, "step_batch", "memory.usage_in_bytes"), "1\n")
+        self1 = joinpath(root1, "self_cgroup"); write(self1, "5:cpuset:/slurm\n4:memory:/slurm/uid_1/job_2/step_batch\n")
+        m1 = job_memory(; cgroup_root = root1, self_cgroup = self1)
+        @test m1.limit == 1073741824 && m1.current == 536870912
+    end
+
     @testset "Line format" begin
         buf = IOBuffer()
         Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(buf)) do
@@ -61,6 +91,6 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
         end
         line = String(take!(buf))
         @test occursin("MEM|format check|main rss", line) && occursin("live", line)
-        @test occursin("|free ", line) && occursin("main GC", line)
+        @test (occursin("|free ", line) || occursin("|job ", line)) && occursin("main GC", line)
     end
 end
