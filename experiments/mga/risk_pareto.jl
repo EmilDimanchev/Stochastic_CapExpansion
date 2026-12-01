@@ -10,6 +10,7 @@ Main MGA functions for running stochastic exploration with Benders and MGA, incl
 function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict, results_folder::String, summary_folder::String; budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(), mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(), sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(), cut_export_settings::AbstractDict = Dict())
 
     write_scenario_selection(inputs, summary_folder)
+    built_with_time_series = writes_scenario_time_series(settings)   # what the subproblems were built to return
     settings = resolve_all_settings(settings, Dict("Budget settings" => budget_settings, "Cap settings" => cap_settings, "Mapping settings" => mapping_settings,
                                                    "Run settings" => run_settings, "Sampling settings" => sampling_settings, "Cut settings" => cut_settings, "Cut export settings" => cut_export_settings))
     budget_settings = settings["Budget settings"]
@@ -19,6 +20,11 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     run_settings = settings["Run settings"]
     cut_export_settings = settings["Cut export settings"]
     export_cuts = cut_export_settings["Export cuts"]
+    # Workers keep the settings the subproblems were built with, and only return the hourly series when
+    # those settings write them (write_subproblem_results). An override here can't reach them.
+    writes_scenario_time_series(settings) == built_with_time_series ||
+        error("run_settings changes whether the scenario time series are written (\"Write case files\" and \"Write all scenarios flag\"), " *
+              "but the subproblems were built without that change. Set it in settings before build_all_subproblems.")
 
     budget_type = budget_settings["Budget type"]
     budget_offset = budget_settings["Budget offset"]
@@ -108,6 +114,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     bank = FinalSolve[]
     use_bank = sampling_method == "GridFill" || export_cuts # the cut export reads the bank too
     gridfill_picks = GridFillPick[]
+    cut_store = Ref{Union{CutTable,Nothing}}(nothing)   # GridFill's cut table, for the cut export
     var_names = capacity_variable_names(inputs)
     bank_record!(label, out, folder) = use_bank && begin
         fs = record_final_solve!(bank, label, out, inputs)
@@ -305,7 +312,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
             n_mga = length(results_cap)
             checkpoint(c, s, e, l) = write_exploration_results!(vcat(results_cap[1:n_mga], c), vcat(results_syscost[1:n_mga], s), vcat(results_emissions[1:n_mga], e),
                                                                 summary_folder, vcat(run_labels, l), summary_name; mapping = mapping)
-            @time rows_cap, rows_syscost, rows_emissions, gf_labels = run_gridfill_sampling!(bank, cut_pool, MP, SPs, inputs, settings, sampling_settings; checkpoint = checkpoint, results_folder = results_folder, pick_log = gridfill_picks)
+            @time rows_cap, rows_syscost, rows_emissions, gf_labels = run_gridfill_sampling!(bank, cut_pool, MP, SPs, inputs, settings, sampling_settings; checkpoint = checkpoint, results_folder = results_folder, pick_log = gridfill_picks, cut_store = cut_store)
             append!(results_cap, rows_cap)
             append!(results_syscost, rows_syscost)
             append!(results_emissions, rows_emissions)
@@ -320,7 +327,8 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
             @info("=== Cut export")
             try
                 log_memory_status("before cut export input (cut pool $(pool_size()) cuts, bank $(length(bank)) plans, $(length(gridfill_picks)) GridFill picks)")
-                export_input = build_cut_export_input(cut_pool, MP, bank, gridfill_picks, inputs, settings; run_id = "$(summary_name) | $(results_folder)")
+                # GridFill's cut store already holds every cut (and its solves' block gradients were freed)
+                export_input = build_cut_export_input(cut_pool, MP, bank, gridfill_picks, inputs, settings; run_id = "$(summary_name) | $(results_folder)", cut_store = cut_store[])
                 export_cut_archive(export_input, summary_folder, cut_export_settings; file_stem = "cut_archive_$(summary_name)")
                 log_memory_status("after cut export")
             catch e

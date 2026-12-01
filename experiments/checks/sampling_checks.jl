@@ -1,7 +1,7 @@
 #=========
 
 GridFill on the real model (src/model/sampling/gridfill_*.jl), without a Benders run:
-  - add_pool_cuts! reads the master's optimality cuts (live and archived, as add_optimality_cuts!
+  - append_pool_cuts! reads the master's optimality cuts (live and archived, as add_optimality_cuts!
     writes them) into exactly the cuts add_final_solve! builds from the same subproblem solves;
   - evaluate_gridfill_batch gives Summary rows with the per-scenario columns and the GF_ lineage
     columns, solved labels inside the bracket, and write_exploration_results! writes them.
@@ -37,7 +37,7 @@ function test_gridfill_real_model(test_index = "gridfill_real")
         push!(solves, fs)
     end
     _archive!(pool, MP, [n for n in keys(pool.live) if occursin("_gfcheck_2_", n)])   # read both paths
-    cb_pool = add_pool_cuts!(CutBank(S * F * K, R + L), pool, MP, settings)
+    cb_pool = table_cut_bank(append_pool_cuts!(CutTable(S * F * K, R + L, 1), pool, MP, settings))
     cb_ref = CutBank(S * F * K, R + L)
     foreach(fs -> add_final_solve!(cb_ref, fs), solves)
     @assert n_cuts(cb_pool) == n_cuts(cb_ref) == 4 * S * F * K "pool gave $(n_cuts(cb_pool)) cuts, expected $(4 * S * F * K)"

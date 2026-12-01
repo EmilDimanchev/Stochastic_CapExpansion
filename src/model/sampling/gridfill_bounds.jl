@@ -8,12 +8,18 @@ Every subproblem solve at a capacity x_j gives one supporting hyperplane per sub
 (scenario s × time block b, see subproblem_blocks),
     θ_{s,b}(x) >= θ_{s,b}(x_j) + β_{s,b}ᵀ (x − x_j) = a + gᵀx,
 valid everywhere because each block's op cost is convex in capacity. A scenario's cost is the
-sum of its blocks', so its floor is the sum over blocks of each block's best cut. The CutBank
-holds the cuts per subproblem, in groups g = s + (b−1)·S, from two sources:
+sum of its blocks', so its floor is the sum over blocks of each block's best cut. Cuts are held
+per subproblem, in groups g = s + (b−1)·S, from two sources:
   - the CutPool (live + archived optimality_cut_* rows of the master): every Benders
     iterate of every anchor / MGA / wing solve, not just the final ones;
   - FinalSolves: the bank's final solves and every evaluated GridFill sample.
 All values are unscaled ($ and $/MW), in the [x; x_line] order of capacity_variable_names.
+
+The run keeps one copy of these cuts, a CutTable (the cuts plus where each came from). GridFill
+builds it, reads it through a CutBank that shares its arrays (table_cut_bank), appends every batch,
+and hands it to the cut export. Once a FinalSolve's cuts are in the table its βb is freed
+(release_block_gradients!), since the table's columns are those same gradients. At 16 zones that
+one copy is ~13.5 GB, so every extra copy costs as much.
 
 Bracket for a blend x = Σ w_j x_j of solved parents (θ_j their per-scenario costs):
   upper: θ_s(x) <= Σ w_j θ_{j,s} =: θ̄_s                  (convexity)
@@ -53,18 +59,26 @@ struct SharedCutBank
     n_blocks::Int
 end
 
-function SharedCutBank(cb::CutBank, pids::AbstractVector{<:Integer})
-    offsets = cumsum([0; length.(cb.a)])
+# Only the cuts in keep[g] of each group g (sorted indices, e.g. from pruned_cut_indices), copied
+# straight into the segment, so the pruned bank never needs its own copy on this process's heap.
+function SharedCutBank(cb::CutBank, keep::AbstractVector, pids::AbstractVector{<:Integer})
+    length(keep) == length(cb.a) || error("SharedCutBank: $(length(keep)) keep lists for $(length(cb.a)) groups.")
+    offsets = cumsum([0; length.(keep)])
     procs_ = unique([myid(); pids])
     a = SharedVector{Float64}(offsets[end]; pids = procs_)
     G = SharedMatrix{Float64}(cut_dimension(cb), offsets[end]; pids = procs_)
+    a_local, G_local = sdata(a), sdata(G)
     for g in eachindex(cb.a)
         cols = offsets[g]+1:offsets[g+1]
-        a[cols] = cb.a[g]
-        G[:, cols] = cb.G[g]
+        a_local[cols] = view(cb.a[g], keep[g])
+        G_local[:, cols] = view(cb.G[g], :, keep[g])
     end
     return SharedCutBank(a, G, offsets, cb.n_blocks)
 end
+
+SharedCutBank(cb::CutBank, pids::AbstractVector{<:Integer}) = SharedCutBank(cb, [eachindex(a) for a in cb.a], pids)
+
+n_cuts(sb::SharedCutBank) = sb.offsets[end]
 
 # A CutBank of views into the shared segment (no copy), on whichever process calls it. Read only:
 # add_final_solve!/add_pool_cuts! would replace the views with private matrices.
@@ -78,13 +92,21 @@ end
 # mappings until they drop their references and collect.
 release!(sb::SharedCutBank) = (finalize(sb.a); finalize(sb.G); nothing)
 
-# One cut per subproblem from a solve at fs.x (only solves with gradients and all scenarios optimal)
+# The cut of group g from a solve at fs.x: intercept θ_g(x_j) − gᵀx_j and slope g = βb[:, g]
+function solve_cut(fs, g::Integer)
+    grad = fs.βb[:, g]
+    return fs.θb[g] - dot(grad, fs.x), grad
+end
+
+# One cut per subproblem from a solve at fs.x (only solves with gradients and all scenarios optimal),
+# straight into a CutBank. The run's own cuts go through its CutTable (append_solves!); this is for
+# building a small bank by hand (tests, checks).
 function add_final_solve!(cb::CutBank, fs)
     (fs.ok && has_gradients(fs)) || return cb
     length(fs.θb) == length(cb.a) || error("add_final_solve!: $(fs.name) has $(length(fs.θb)) subproblems, the cut bank $(length(cb.a)) groups.")
     for g in eachindex(cb.a)
-        grad = fs.βb[:, g]
-        push!(cb.a[g], fs.θb[g] - dot(grad, fs.x))
+        a, grad = solve_cut(fs, g)
+        push!(cb.a[g], a)
         cb.G[g] = hcat(cb.G[g], grad)
     end
     return cb
@@ -95,8 +117,9 @@ end
 # with c = 1 for an optimal subproblem (c = 0 rows carry no information and are skipped).
 # alpha is the scaled op cost of block b of scenario (s,f,k), so θ_{s,b}(x) >= scale·(b − aᵀx)/c.
 # Returns the cuts as (group, a, g, name), group = s + (b−1)·S over (s,f,k,b) column-major (the
-# FinalSolve θb order), and the number of optimality rows skipped.
-function pool_optimality_cuts(pool, MP::Model, settings::Dict)
+# FinalSolve θb order), and the number of optimality rows skipped. slopes = false leaves every g
+# empty, for when only the count of skipped rows is needed.
+function pool_optimality_cuts(pool, MP::Model, settings::Dict; slopes::Bool = true)
     scale = settings["Scaling factor cost"]
     alpha = MP[:alpha]
     xvars = vcat(vec(collect(MP[:x])), vec(collect(MP[:x_line])))
@@ -107,11 +130,11 @@ function pool_optimality_cuts(pool, MP::Model, settings::Dict)
     skipped = 0
     function add_row!(terms, b, cut_name)
         s, c = 0, 0.0
-        g = zeros(d)
+        g = zeros(slopes ? d : 0)
         for (v, coef) in terms
             if haskey(scen_of, v)
                 s, c = scen_of[v], coef
-            elseif haskey(pos_of, v)
+            elseif slopes && haskey(pos_of, v)
                 g[pos_of[v]] = coef
             end
         end
@@ -119,7 +142,8 @@ function pool_optimality_cuts(pool, MP::Model, settings::Dict)
             skipped += 1
             return
         end
-        push!(cuts, (group = s, a = scale * b / c, g = -scale .* g ./ c, name = cut_name))
+        g .= -scale .* g ./ c    # in place, same arithmetic as before
+        push!(cuts, (group = s, a = scale * b / c, g = g, name = cut_name))
     end
     for (n, con) in pool.live
         startswith(n, "optimality_cut_") || continue
@@ -134,23 +158,127 @@ function pool_optimality_cuts(pool, MP::Model, settings::Dict)
     return cuts, skipped
 end
 
-# Adds every optimality cut in the pool to the bank (see pool_optimality_cuts).
-function add_pool_cuts!(cb::CutBank, pool, MP::Model, settings::Dict)
+#---- The run's cut store --------------------------------------------------------------------
+# Cuts per subproblem group g = s + (b−1)·S (the CutBank and FinalSolve.θb order). Within a group the
+# order is: pool cuts, then final solves in the order they were appended, so batch numbers never
+# decrease along a group (cut_bank_before_batch relies on that).
+struct CutTable
+    alpha::Vector{Vector{Float64}}   # per group: K_g intercepts, $
+    beta::Vector{Matrix{Float64}}    # per group: n × K_g slopes, $/MW
+    source::Vector{Vector{Int}}      # per group: index into sources
+    iteration::Vector{Vector{Int}}   # per group: Benders iteration (0 for a final solve)
+    batch::Vector{Vector{Int}}       # per group: GridFill batch (0 for anything before GridFill)
+    n_blocks::Int                    # B: groups are S·B
+    sources::Vector{String}          # the solve (or Benders case) each cut came from
+end
+
+CutTable(n_groups::Int, n::Int, n_blocks::Int) =
+    CutTable([Float64[] for _ in 1:n_groups], [zeros(n, 0) for _ in 1:n_groups], [Int[] for _ in 1:n_groups],
+             [Int[] for _ in 1:n_groups], [Int[] for _ in 1:n_groups], n_blocks, String[])
+
+n_table_cuts(t::CutTable) = sum(length, t.alpha)
+
+# The table's cuts as a CutBank. Without masks it shares the table's arrays: nothing is copied, and
+# cuts appended to the table later show up in the bank. With masks it copies the selected cuts.
+table_cut_bank(table::CutTable) = CutBank(table.alpha, table.beta, table.n_blocks)
+table_cut_bank(table::CutTable, masks) =
+    CutBank([table.alpha[g][masks[g]] for g in eachindex(masks)], [table.beta[g][:, masks[g]] for g in eachindex(masks)], table.n_blocks)
+
+# Cut names are optimality_cut_<case>_<iteration>_[s,f,k,b]; see add_optimality_cuts!.
+function parse_cut_name(name::AbstractString)
+    m = match(r"^optimality_cut_(.*)_(\d+)_\[", name)
+    m === nothing && error("Unexpected cut name \"$name\"")
+    return String(m.captures[1]), parse(Int, m.captures[2])
+end
+
+# Index of `label` in the table's sources, adding it if new
+source_id!(ids::Dict{String,Int}, t::CutTable, label::AbstractString) =
+    get!(ids, label) do
+        push!(t.sources, label)
+        length(t.sources)
+    end
+
+source_ids(t::CutTable) = Dict(label => i for (i, label) in enumerate(t.sources))
+
+# Appends cuts from pool_optimality_cuts (group, a, g, name), in their order. Each group's new slopes
+# go into one preallocated matrix, so no per-cut copies are kept.
+function append_pool_cuts!(t::CutTable, pool_cuts)
+    n = size(t.beta[1], 1)
+    counts = zeros(Int, length(t.alpha))
+    foreach(cut -> counts[cut.group] += 1, pool_cuts)
+    slopes = [Matrix{Float64}(undef, n, counts[g]) for g in eachindex(counts)]
+    filled = zeros(Int, length(t.alpha))
+    ids = source_ids(t)
+    for cut in pool_cuts
+        case, iteration = parse_cut_name(cut.name)
+        g = cut.group
+        isempty(t.batch[g]) || t.batch[g][end] == 0 || error("append_pool_cuts!: pool cuts must come before any GridFill batch.")
+        filled[g] += 1
+        slopes[g][:, filled[g]] = cut.g
+        push!(t.alpha[g], cut.a); push!(t.source[g], source_id!(ids, t, case))
+        push!(t.iteration[g], iteration); push!(t.batch[g], 0)
+    end
+    for g in eachindex(slopes)
+        counts[g] > 0 && (t.beta[g] = hcat(t.beta[g], slopes[g]))
+    end
+    return t
+end
+
+# Every optimality cut in the pool (see pool_optimality_cuts), appended to the table.
+function append_pool_cuts!(t::CutTable, pool, MP::Model, settings::Dict)
+    length(t.alpha) == length(MP[:alpha]) || error("append_pool_cuts!: the cut table has $(length(t.alpha)) groups, the master $(length(MP[:alpha])) subproblems.")
     cuts, _ = pool_optimality_cuts(pool, MP, settings)
-    a_new = [Float64[] for _ in eachindex(cb.a)]
-    g_new = [Vector{Float64}[] for _ in eachindex(cb.a)]
-    length(cb.a) == length(MP[:alpha]) || error("add_pool_cuts!: the cut bank has $(length(cb.a)) groups, the master $(length(MP[:alpha])) subproblems.")
-    for cut in cuts
-        push!(a_new[cut.group], cut.a)
-        push!(g_new[cut.group], cut.g)
+    append_pool_cuts!(t, cuts)
+    @info("GridFill cut store: $(length(cuts)) optimality cuts taken from the cut pool ($(length(pool.live)) live, $(n_archived(pool)) archived cuts in the pool)")
+    return t
+end
+
+# A FinalSolve whose cuts are in a CutTable can have its βb freed (release_block_gradients!). It is
+# then 0 × 0, unlike the d × 0 of a solve that never had gradients, so it can't be added twice.
+gradients_released(fs) = size(fs.βb) == (0, 0) && !isempty(fs.θb)
+release_block_gradients!(fs) = (fs.βb = zeros(0, 0); fs)
+
+# One cut per subproblem for each solve with gradients whose subproblems all solved, in order,
+# tagged with its GridFill batch (one number for all, or one per solve). One hcat per group for the
+# whole call: appending solve by solve copied every group's matrix each time, ~29 TiB of copies over a
+# 16-zone GridFill. release = true frees each solve's βb once its cuts are in the table.
+function append_solves!(t::CutTable, solves::AbstractVector, batch; release::Bool = false)
+    batches = batch isa Integer ? fill(Int(batch), length(solves)) : collect(Int, batch)
+    length(batches) == length(solves) || error("append_solves!: $(length(solves)) solves but $(length(batches)) batch numbers.")
+    for fs in solves
+        gradients_released(fs) && error("append_solves!: the cuts of $(fs.name) are already in a cut table (its βb was freed).")
     end
-    for s in eachindex(cb.a)
-        isempty(a_new[s]) && continue
-        append!(cb.a[s], a_new[s])
-        cb.G[s] = hcat(cb.G[s], reduce(hcat, g_new[s]))
+    use = [i for i in eachindex(solves) if solves[i].ok && has_gradients(solves[i])]
+    isempty(use) && return t
+    for i in use
+        length(solves[i].θb) == length(t.alpha) || error("append_solves!: $(solves[i].name) has $(length(solves[i].θb)) subproblems, the cut table $(length(t.alpha)) groups.")
     end
-    @info("GridFill cut bank: $(length(cuts)) optimality cuts taken from the cut pool ($(length(pool.live)) live, $(n_archived(pool)) archived cuts in the pool)")
-    return cb
+    issorted(batches[use]) || error("append_solves!: batch numbers must not decrease along the solves.")
+    isempty(t.batch[1]) || t.batch[1][end] <= batches[use[1]] || error("append_solves!: batch $(batches[use[1]]) comes after batch $(t.batch[1][end]).")
+    ids = source_ids(t)
+    src = [source_id!(ids, t, solves[i].name) for i in use]
+    n = size(t.beta[1], 1)
+    for g in eachindex(t.alpha)
+        slopes = Matrix{Float64}(undef, n, length(use))
+        for (j, i) in enumerate(use)
+            a, grad = solve_cut(solves[i], g)
+            slopes[:, j] = grad
+            push!(t.alpha[g], a); push!(t.source[g], src[j]); push!(t.iteration[g], 0); push!(t.batch[g], batches[i])
+        end
+        t.beta[g] = hcat(t.beta[g], slopes)
+    end
+    release && foreach(i -> release_block_gradients!(solves[i]), use)
+    return t
+end
+
+# The cut table of a run from scratch: pool cuts (from pool_optimality_cuts), then the bank's solves
+# tagged with their GridFill batch. The same order GridFill builds its store in.
+function collect_cut_table(pool_cuts, bank::AbstractVector, plan_batch::AbstractVector{Int})
+    S, G, n = length(bank[1].θ), length(bank[1].θb), length(bank[1].x)
+    t = CutTable(G, n, G ÷ S)
+    append_pool_cuts!(t, pool_cuts)
+    append_solves!(t, bank, plan_batch)
+    return t
 end
 
 # Per-group cut maximum at each column of X (d × m): (S·B) × m. −Inf where a group has no cut.
@@ -165,33 +293,54 @@ end
 
 # Per-scenario floor at each column of X: S × m, the sum over a scenario's blocks of each block's
 # best cut. −Inf where any block of the scenario has no cut.
-function cut_values(cb::CutBank, X::AbstractMatrix)
-    l = group_cut_values(cb, X)
-    S = n_scenarios(cb)
-    return dropdims(sum(reshape(l, S, cb.n_blocks, size(X, 2)); dims = 2); dims = 2)
-end
+cut_values(cb::CutBank, X::AbstractMatrix) = sum_over_blocks(group_cut_values(cb, X), cb.n_blocks)
+
+# Per-group values (S·B × m, groups g = s + (b−1)·S) summed over each scenario's blocks: S × m
+sum_over_blocks(l::AbstractMatrix, n_blocks::Integer) =
+    dropdims(sum(reshape(l, size(l, 1) ÷ n_blocks, n_blocks, size(l, 2)); dims = 2); dims = 2)
 
 # Keep, per group (scenario × block), only the cuts that attain the maximum at one of the reference
 # points (columns of Xref). Any subset of cuts still gives a valid lower bound; keeping those active
 # around the parents keeps the bound almost as tight at a fraction of the cost.
-function prune_cuts(cb::CutBank, Xref::AbstractMatrix)
-    out = CutBank(n_scenarios(cb), size(Xref, 1); n_blocks = cb.n_blocks)
-    for s in eachindex(cb.a)
-        isempty(cb.a[s]) && continue
-        keep = active_cut_indices(cb.a[s], cb.G[s], Xref)
-        out.a[s] = cb.a[s][keep]
-        out.G[s] = cb.G[s][:, keep]
+prune_cuts(cb::CutBank, Xref::AbstractMatrix) = subset_cuts(cb, pruned_cut_indices(cb, Xref))
+
+# The kept cut indices of every group (what prune_cuts keeps), without copying any cuts. One
+# evaluation buffer serves every group.
+function pruned_cut_indices(cb::CutBank, Xref::AbstractMatrix)
+    buffer = Matrix{Float64}(undef, maximum(length, cb.a; init = 0), min(size(Xref, 2), ACTIVE_CUT_CHUNK))
+    return [isempty(cb.a[g]) ? Int[] : active_cut_indices(cb.a[g], cb.G[g], Xref; buffer = buffer) for g in eachindex(cb.a)]
+end
+
+# A new bank holding cuts keep[g] of each group g
+function subset_cuts(cb::CutBank, keep::AbstractVector)
+    out = empty_cut_bank(cb)
+    for g in eachindex(cb.a)
+        isempty(keep[g]) && continue
+        out.a[g] = cb.a[g][keep[g]]
+        out.G[g] = cb.G[g][:, keep[g]]
     end
     return out
 end
 
+empty_cut_bank(cb::CutBank) = CutBank(n_scenarios(cb), cut_dimension(cb); n_blocks = cb.n_blocks)
+
+const ACTIVE_CUT_CHUNK = 500    # reference points evaluated at once: bounds the n_cuts × chunk buffer
+
 # One group's cuts (intercepts a, slopes G: d × n_cuts) that attain the max at some column of Xref,
 # sorted. The cut export's replay calls this per group on the workers, so it must stay exactly what
-# prune_cuts does.
-function active_cut_indices(a::AbstractVector, G::AbstractMatrix, Xref::AbstractMatrix)
+# prune_cuts does. The values a + Gᵀx go into `buffer` (at least n_cuts × ACTIVE_CUT_CHUNK, reused
+# across calls): the same product and sum as a .+ G' * Xref[:, cols], without a new matrix per chunk.
+# Over a 16-zone GridFill those temporaries were ~7 TiB of allocations on main.
+function active_cut_indices(a::AbstractVector, G::AbstractMatrix, Xref::AbstractMatrix;
+                            buffer::AbstractMatrix{Float64} = Matrix{Float64}(undef, length(a), min(size(Xref, 2), ACTIVE_CUT_CHUNK)))
+    K = length(a)
+    size(buffer, 1) >= K && size(buffer, 2) >= min(size(Xref, 2), ACTIVE_CUT_CHUNK) || error("active_cut_indices: buffer is $(size(buffer)), needs at least $K × $(min(size(Xref, 2), ACTIVE_CUT_CHUNK)).")
     keep = Int[]
-    for cols in Iterators.partition(axes(Xref, 2), 500)        # bounds the n_cuts × chunk temporary
-        append!(keep, vec(getindex.(argmax(a .+ G' * Xref[:, cols]; dims = 1), 1)))
+    for cols in Iterators.partition(axes(Xref, 2), ACTIVE_CUT_CHUNK)
+        V = view(buffer, 1:K, 1:length(cols))
+        mul!(V, transpose(G), view(Xref, :, cols))
+        V .= a .+ V
+        append!(keep, vec(getindex.(argmax(V; dims = 1), 1)))
     end
     return unique!(sort!(keep))
 end
@@ -202,15 +351,20 @@ cvar_columns(L::AbstractMatrix, p::AbstractVector, α::Real) = [dot(cvar_tail_we
 # Bracket for m blends at once. Θ: S × n parent op costs; inv: n investment costs; parents:
 # m × 3 parent indices; W: m × 3 weights; X: d × m blended capacities.
 # Returns a NamedTuple of m-vectors (ub/lb/mid for EV and CVaR, and the exact inv).
-function blend_bracket(cb::CutBank, Θ::AbstractMatrix, inv::AbstractVector, p::AbstractVector, α::Real,
-                       parents::AbstractMatrix{Int}, W::AbstractMatrix, X::AbstractMatrix)
+blend_bracket(cb::CutBank, Θ::AbstractMatrix, inv::AbstractVector, p::AbstractVector, α::Real,
+              parents::AbstractMatrix{Int}, W::AbstractMatrix, X::AbstractMatrix) =
+    bracket_from_floors(cut_values(cb, X), Θ, inv, p, α, parents, W)
+
+# The same bracket from the per-scenario cut floors L (S × m) at the blends, already computed
+# (the cut export's replay gets them from the workers).
+function bracket_from_floors(L::AbstractMatrix, Θ::AbstractMatrix, inv::AbstractVector, p::AbstractVector, α::Real,
+                             parents::AbstractMatrix{Int}, W::AbstractMatrix)
     m = size(parents, 1)
     pn = p ./ sum(p)
     θbar = zeros(size(Θ, 1), m)
     for i in 1:m, k in axes(parents, 2)
         θbar[:, i] .+= W[i, k] .* view(Θ, :, parents[i, k])
     end
-    L = cut_values(cb, X)
     L = min.(L, θbar)                     # a cut can never exceed the true cost; guards numerical noise
     ub_ev, lb_ev = vec(pn' * θbar), vec(pn' * L)
     ub_cvar, lb_cvar = cvar_columns(θbar, pn, α), cvar_columns(L, pn, α)

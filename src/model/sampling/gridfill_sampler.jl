@@ -324,18 +324,24 @@ _set_gridfill_ctx!(ctx, shared::SharedCutBank) = (GRIDFILL_WORKER_CTX[] = with_c
 _clear_gridfill_ctx!() = (GRIDFILL_WORKER_CTX[] = nothing; nothing)
 _gridfill_cells_on_worker(cells, tuning, n_keep, seed, rnd) = [cell_candidates(GRIDFILL_WORKER_CTX[], c, tuning, n_keep, seed, rnd) for c in cells]
 
+# pruned = (cuts, keep): the workers' bank is cuts' groups restricted to keep (pruned_cut_indices),
+# copied straight into shared memory, and ctx.cuts is ignored. That way the pruned bank is never
+# built on main's heap (~12 GB at 16 zones). Without it the workers get ctx.cuts.
 function run_candidate_stage(ctx::GridFillContext, cells::Vector{Tuple{Int,Int}}, tuning, n_keep::Int, seed::Integer, rnd::Integer;
-                             parallel::Bool = nworkers() > 0 && workers() != [myid()], log_memory::Bool = false)
-    parallel || return [cell_candidates(ctx, c, tuning, n_keep, seed, rnd) for c in cells]
+                             parallel::Bool = nworkers() > 0 && workers() != [myid()], log_memory::Bool = false, pruned = nothing)
+    if !parallel
+        pruned === nothing || error("run_candidate_stage: `pruned` is for the parallel stage; serially, put the pruned bank in ctx.")
+        return [cell_candidates(ctx, c, tuning, n_keep, seed, rnd) for c in cells]
+    end
     pids = workers()
     out = Vector{Vector{GridFillCellResult}}(undef, length(pids))
-    shared = SharedCutBank(ctx.cuts, pids)
-    ctx_light = with_cuts(ctx, CutBank(n_scenarios(ctx.cuts), cut_dimension(ctx.cuts); n_blocks = ctx.cuts.n_blocks))
+    shared = pruned === nothing ? SharedCutBank(ctx.cuts, pids) : SharedCutBank(pruned[1], pruned[2], pids)
+    ctx_light = with_cuts(ctx, empty_cut_bank(ctx.cuts))
     try
         @sync for pid in pids
             @async remotecall_wait(_set_gridfill_ctx!, pid, ctx_light, shared)
         end
-        log_memory && log_memory_status("GridFill round $rnd: context on workers ($(n_cuts(ctx.cuts)) cuts in one shared copy)")
+        log_memory && log_memory_status("GridFill round $rnd: context on workers ($(n_cuts(shared)) cuts in one shared copy)")
         @sync for (w, pid) in enumerate(pids)
             @async out[w] = remotecall_fetch(_gridfill_cells_on_worker, pid, cells[w:length(pids):end], tuning, n_keep, seed, rnd)
         end
@@ -344,7 +350,7 @@ function run_candidate_stage(ctx::GridFillContext, cells::Vector{Tuple{Int,Int}}
             @async remotecall_wait(_clear_gridfill_ctx!, pid)
         end
         release!(shared)
-        @everywhere GC.gc()
+        release_freed_memory!()    # every worker drops its mapping of the segment and returns freed pages
     end
     results = reduce(vcat, out)
     return results[sortperm([r.cell for r in results])]

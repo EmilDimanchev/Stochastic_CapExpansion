@@ -20,6 +20,9 @@ holds everything GridFill needs about that portfolio:
        and d × S·B, flattened column-major over (s,f,k,b), so entry ω + (b−1)·S is block b of
        scenario ω. θ and β are their sums over blocks. The cuts GridFill and the cut export use
        are these per-block tangents; with one block per scenario θb = θ and βb = β.
+       Once a solve's cuts are in the run's cut store (CutTable, gridfill_bounds.jl), its βb is
+       freed (0 × 0, see gradients_released): the store's columns are the same numbers, ~4.5 MB per
+       solve at 16 zones. θb, θ and β are kept.
 
 Important: θ and β are always taken from subproblems solved AT x. The Summary columns
 EV_OpCost/CVaR_OpCost come from the last Benders iterate's estimate, which can belong to a

@@ -146,9 +146,14 @@ end
         # Archive half of them: both the live and the archived path are read
         to_archive = [n for n in keys(pool.live) if occursin("_t_2_", n) || occursin("_t_5_", n)]
         _archive!(pool, MP, to_archive)
-        cb_pool = CutBank(S * F, 4)
-        add_pool_cuts!(cb_pool, pool, MP, settings)
+        table = append_pool_cuts!(CutTable(S * F, 4, 1), pool, MP, settings)
+        cb_pool = table_cut_bank(table)
         @test n_cuts(cb_pool) == n_cuts(cb_ref) == 6 * S * F
+        @test sort(table.sources) == ["t"] && all(all(b .== 0) for b in table.batch)
+        # slopes = false reads the same rows, for the skipped count only
+        cuts_full, skipped = pool_optimality_cuts(pool, MP, settings)
+        cuts_light, skipped_light = pool_optimality_cuts(pool, MP, settings; slopes = false)
+        @test skipped_light == skipped && length(cuts_light) == length(cuts_full) && all(isempty(c.g) for c in cuts_light)
         Y = permutedims(reduce(vcat, [fs.x' for fs in bank]))
         @test cut_values(cb_pool, Y) ≈ cut_values(cb_ref, Y) rtol = 1e-9
     end
@@ -172,6 +177,62 @@ end
         @test any(cut_values(blocks, Y) .> cut_values(summed, Y) .+ 1e-6)                      # and tighter somewhere
         pr = prune_cuts(blocks, X)
         @test pr.n_blocks == B && cut_values(pr, X) ≈ cut_values(blocks, X)
+    end
+
+    @testset "Cut store: one copy, shared with the bank, appended per batch" begin
+        let   # local: the testsets around this one use tc, p, ... (assigning them here would change theirs)
+            local S, B, d, rng, tc, p, solves, ref, store_solves, t, cb
+            S, B, d = 5, 3, 4
+            rng = Xoshiro(23)
+            tc = toy_cost(rng, S * B, 12, d)
+            p = fill(1 / S, S)
+            solves = [toy_block_solve("P_$i", 30 .* rand(rng, d), tc, p, B) for i in 1:9]
+            solves[4].ok = false                                           # skipped, like the old path
+            ref = CutBank(S, d; n_blocks = B); foreach(fs -> add_final_solve!(ref, fs), solves)
+            store_solves = deepcopy(solves)
+            t = CutTable(S * B, d, B)
+            append_solves!(t, store_solves[1:5], 0; release = true)
+            cb = table_cut_bank(t)
+            @test cb.a === t.alpha && cb.G === t.beta                      # shares, doesn't copy
+            append_solves!(t, store_solves[6:9], 1; release = true)        # one hcat per group for the batch
+            @test all(cb.a[g] == ref.a[g] && cb.G[g] == ref.G[g] for g in eachindex(ref.a))   # identical to solve by solve
+            @test all(t.batch[g] == [0, 0, 0, 0, 1, 1, 1, 1] for g in eachindex(t.batch))
+            @test t.sources == [fs.name for fs in solves if fs.ok]
+            @test all(gradients_released(fs) for fs in store_solves if fs.ok) && !gradients_released(store_solves[4])
+            @test all(fs.β == solves[i].β for (i, fs) in enumerate(store_solves))   # only βb is freed
+            @test_throws ErrorException append_solves!(t, store_solves[1:1], 2)     # its cuts are already stored
+            @test_throws ErrorException append_solves!(t, solves[1:1], 0)            # batches can't go back
+            @test collect_cut_table([], solves, [0, 0, 0, 0, 0, 1, 1, 1, 1]).beta == t.beta
+
+        end
+    end
+
+    @testset "Pruning internals: buffered argmax and keep lists match the old expression" begin
+        let
+            local old_active, rng, ai, Gi, Xi, at, Gt, Xt, cb, Xref, keep, pr
+            old_active(a, G, Xref) = (local idx = Int[]; for cols in Iterators.partition(axes(Xref, 2), 500)
+                                          append!(idx, vec(getindex.(argmax(a .+ G' * Xref[:, cols]; dims = 1), 1))); end; unique!(sort!(idx)))
+            rng = Xoshiro(5)
+            for (K, m) in [(1, 3), (40, 1), (300, 499), (300, 500), (300, 1234)]
+                ai, Gi, Xi = randn(rng, K), randn(rng, 6, K), randn(rng, 6, m)
+                @test active_cut_indices(ai, Gi, Xi) == old_active(ai, Gi, Xi)
+                @test active_cut_indices(ai, Gi, Xi; buffer = zeros(K + 17, 500)) == old_active(ai, Gi, Xi)   # taller shared buffer
+                @test active_cut_indices(ai, view(Gi, :, 1:K), view(Xi, :, 1:m)) == old_active(ai, Gi, Xi)
+            end
+            # Ties: duplicated cuts keep the first, as argmax does
+            at, Gt, Xt = [1.0, 1.0, 0.0], [0.0 0.0 1.0; 0.0 0.0 1.0], [0.0 5.0; 0.0 5.0]
+            @test active_cut_indices(at, Gt, Xt) == old_active(at, Gt, Xt) == [1, 3]
+            @test_throws ErrorException active_cut_indices(at, Gt, Xt; buffer = zeros(2, 2))
+
+            cb = gf_context(bank).cuts
+            Xref = hcat(permutedims(reduce(vcat, [fs.x' for fs in bank])), random_parent_blends(reduce(vcat, [fs.x' for fs in bank]), 300, Xoshiro(1)))
+            keep = pruned_cut_indices(cb, Xref)
+            @test keep == [old_active(cb.a[g], cb.G[g], Xref) for g in eachindex(cb.a)]
+            pr = prune_cuts(cb, Xref)
+            @test all(pr.a[g] == cb.a[g][keep[g]] && pr.G[g] == cb.G[g][:, keep[g]] for g in eachindex(cb.a))
+            @test n_cuts(empty_cut_bank(cb)) == 0 && cut_dimension(empty_cut_bank(cb)) == cut_dimension(cb)
+
+        end
     end
 
     @testset "Cells, frontier and unreachable cells" begin
@@ -268,6 +329,22 @@ end
             finally
                 release!(shared)
             end
+
+            # Pruned straight from keep lists: the same shared bank as sharing prune_cuts' copy, and the
+            # same candidates when main's context carries no cuts at all
+            Xref = permutedims(ctx.X)
+            keep = pruned_cut_indices(cb, Xref)
+            from_keep, from_copy = SharedCutBank(cb, keep, workers()), SharedCutBank(prune_cuts(cb, Xref), workers())
+            try
+                @test sdata(from_keep.a) == sdata(from_copy.a) && sdata(from_keep.G) == sdata(from_copy.G) && from_keep.offsets == from_copy.offsets
+            finally
+                release!(from_keep); release!(from_copy)
+            end
+            ctx_pruned = with_cuts(ctx, prune_cuts(cb, Xref))
+            serial_pruned = run_candidate_stage(ctx_pruned, cells, GF_FAST, 10, 7, 1; parallel = false)
+            par_pruned = run_candidate_stage(with_cuts(ctx, empty_cut_bank(cb)), cells, GF_FAST, 10, 7, 1; parallel = true, pruned = (cb, keep))
+            @test all(r1.status == r2.status && r1.tri == r2.tri && r1.W == r2.W && r1.bracket == r2.bracket for (r1, r2) in zip(par_pruned, serial_pruned))
+            @test release_freed_memory!() >= 0
         finally
             isempty(added) || rmprocs(added)
         end
@@ -278,9 +355,19 @@ end
         n0 = length(bank1)
         sampling = gf_sampling(samples = 30, batch = 8)
         ckpts = Int[]
+        bank1_before = deepcopy(bank1)
+        evaluated = FinalSolve[]                       # copies of every sample's solve, βb intact
+        toy = gf_toy_evaluator(tc1, p1)
+        keep_copies = (picks, SPs, inputs, settings, g) -> (out = toy(picks, SPs, inputs, settings, g); append!(evaluated, deepcopy(out[4])); out)
+        picks1, store = GridFillPick[], Ref{Any}(nothing)
         c, s, e, labels = run_gridfill_sampling!(bank1, nothing, nothing, nothing, GF_INPUTS, GF_SETTINGS, sampling;
                                                  checkpoint = (c, s, e, l) -> push!(ckpts, length(l)), tuning = GF_FAST,
-                                                 evaluate = gf_toy_evaluator(tc1, p1), parallel = false)
+                                                 evaluate = keep_copies, parallel = false, pick_log = picks1, cut_store = store)
+        # The store holds every cut, in the order collecting them from scratch gives, and is the only copy
+        table = store[]
+        scratch = collect_cut_table([], vcat(bank1_before, evaluated), plan_batches(bank1, picks1))
+        @test table.alpha == scratch.alpha && table.beta == scratch.beta && table.batch == scratch.batch && table.sources == scratch.sources
+        @test all(gradients_released(fs) for fs in bank1 if fs.ok)
         @test 0 < length(labels) <= 30 && length(bank1) == n0 + length(labels)
         @test labels == ["GridFill_$k" for k in eachindex(labels)]
         @test issorted(ckpts; lt = <=) && ckpts[end] == length(labels) && all(diff([0; ckpts]) .<= 8)   # one checkpoint per batch

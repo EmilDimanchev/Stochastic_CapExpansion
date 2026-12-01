@@ -48,29 +48,15 @@ const CUT_EXPORT_CHUNK_PROBES = 64    # points evaluated at once; keeps the reus
 
 #---- 1. Collect ----------------------------------------------------------------------------
 
-# Cuts per subproblem group g = s + (b−1)·S (scenario s, block b; the CutBank and FinalSolve.θb order).
-# Within a group the order is: pool cuts, then final solves in bank order.
-struct CutTable
-    alpha::Vector{Vector{Float64}}   # per group: K_g intercepts, $
-    beta::Vector{Matrix{Float64}}    # per group: n × K_g slopes, $/MW
-    source::Vector{Vector{Int}}      # per group: index into CutExportInput.sources
-    iteration::Vector{Vector{Int}}   # per group: Benders iteration (0 for a final solve)
-    batch::Vector{Vector{Int}}       # per group: GridFill batch (0 for anything before GridFill)
-    n_blocks::Int                    # B: groups are S·B
-end
+# The cuts live in a CutTable (gridfill_bounds.jl): the run's one cut store, which GridFill builds
+# and hands over, or collect_cut_table builds here when GridFill didn't run.
 
-# The table's cuts (or a subset) as a GridFill CutBank, whose cut_values sum over blocks
-table_cut_bank(table::CutTable, masks = [trues(length(a)) for a in table.alpha]) =
-    CutBank([table.alpha[g][masks[g]] for g in eachindex(masks)], [table.beta[g][:, masks[g]] for g in eachindex(masks)], table.n_blocks)
-
-n_table_cuts(t::CutTable) = sum(length, t.alpha)
-
-# Everything the export needs, copied out of the run. Only plain data, so it can be saved
-# with Serialization and pruned again without the model.
+# Everything the export needs from the run. Only plain data, so it can be saved with Serialization
+# and pruned again without the model. `cuts` is the run's own cut store, not a copy.
 struct CutExportInput
     run_id::String
     cuts::CutTable
-    sources::Vector{String}
+    sources::Vector{String}          # cuts.sources (the same vector)
     skipped_rows::Int                # pool optimality rows with no alpha term (non-optimal subproblem)
     plan_ids::Vector{String}
     plan_x::Matrix{Float64}          # n × N
@@ -89,54 +75,22 @@ struct CutExportInput
     picks::Vector{GridFillPick}      # empty if GridFill didn't run
 end
 
-# Cut names are optimality_cut_<case>_<iteration>_[s,f,k,b]; see add_optimality_cuts!.
-function parse_cut_name(name::AbstractString)
-    m = match(r"^optimality_cut_(.*)_(\d+)_\[", name)
-    m === nothing && error("Unexpected cut name \"$name\"")
-    return String(m.captures[1]), parse(Int, m.captures[2])
-end
-
-# Group pool cuts and final-solve cuts by subproblem. `pool_cuts` comes from pool_optimality_cuts.
-function collect_cut_table(pool_cuts, bank::AbstractVector, plan_batch::AbstractVector{Int})
-    S, G, n = length(bank[1].θ), length(bank[1].θb), length(bank[1].x)
-    alpha = [Float64[] for _ in 1:G]
-    slopes = [Vector{Float64}[] for _ in 1:G]
-    source, iteration, batch = ([Int[] for _ in 1:G] for _ in 1:3)
-    sources = String[]
-    source_id = Dict{String, Int}()
-    id_of(label) = get!(source_id, label) do
-        push!(sources, label)
-        length(sources)
-    end
-    function add!(group, a, g, label, iter, b)
-        push!(alpha[group], a); push!(slopes[group], g); push!(source[group], id_of(label))
-        push!(iteration[group], iter); push!(batch[group], b)
-    end
-    for cut in pool_cuts
-        case, iter = parse_cut_name(cut.name)
-        add!(cut.group, cut.a, cut.g, case, iter, 0)
-    end
-    # The same tangent add_final_solve! builds: θ_g(x) >= θ_g(x_j) + g'(x - x_j)
-    for (fs, b) in zip(bank, plan_batch)
-        (fs.ok && has_gradients(fs)) || continue
-        for group in 1:G
-            g = fs.βb[:, group]
-            add!(group, fs.θb[group] - dot(g, fs.x), g, fs.name, 0, b)
-        end
-    end
-    beta = [isempty(slopes[g]) ? zeros(n, 0) : reduce(hcat, slopes[g]) for g in 1:G]
-    return CutTable(alpha, beta, source, iteration, batch, G ÷ S), sources
-end
-
 # Input from toy or real parts; the inputs/settings wrapper is below.
-function build_cut_export_input(pool_cuts, skipped_rows::Int, bank::AbstractVector, picks::AbstractVector;
+function build_cut_export_input(pool_cuts, skipped_rows::Int, bank::AbstractVector, picks::AbstractVector; kwargs...)
+    isempty(bank) && error("Cut export: no final solves were recorded.")
+    return build_cut_export_input(collect_cut_table(pool_cuts, bank, plan_batches(bank, picks)), skipped_rows, bank, picks; kwargs...)
+end
+
+# GridFill batch of each plan in the bank (0 for anything before GridFill)
+plan_batches(bank::AbstractVector, picks::AbstractVector) = (batch_of = Dict(pk.name => pk.batch for pk in picks); [get(batch_of, fs.name, 0) for fs in bank])
+
+# From a cut table that already holds every cut (GridFill's store): nothing is collected again.
+function build_cut_export_input(table::CutTable, skipped_rows::Int, bank::AbstractVector, picks::AbstractVector;
                                 run_id::String, var_name, var_resource, var_zone, var_units, scenario_label,
                                 cvar_alpha::Real, seed::Integer, scaling_factor_cost::Real)
     isempty(bank) && error("Cut export: no final solves were recorded.")
-    batch_of = Dict(pk.name => pk.batch for pk in picks)
-    plan_batch = [get(batch_of, fs.name, 0) for fs in bank]
-    table, sources = collect_cut_table(pool_cuts, bank, plan_batch)
-    return CutExportInput(run_id, table, sources, skipped_rows,
+    plan_batch = plan_batches(bank, picks)
+    return CutExportInput(run_id, table, table.sources, skipped_rows,
                           [fs.name for fs in bank], reduce(hcat, [fs.x for fs in bank]), reduce(hcat, [fs.θ for fs in bank]),
                           [fs.ok for fs in bank], plan_batch, var_name, var_resource, var_zone, var_units,
                           bank[1].p, scenario_label, Float64(cvar_alpha), Int(seed), Float64(scaling_factor_cost), collect(picks))
@@ -154,12 +108,16 @@ function capacity_variable_metadata(inputs::Dict)
             zone = vcat(zone, line_zone), units = fill("MW", length(names)))
 end
 
-function build_cut_export_input(cut_pool, MP, bank::AbstractVector, picks::AbstractVector, inputs::Dict, settings::Dict; run_id::String)
-    pool_cuts, skipped = pool_optimality_cuts(cut_pool, MP, settings)
+# cut_store: GridFill's CutTable (run_gridfill_sampling!'s `cut_store`), which already holds every pool
+# and final-solve cut; its solves' βb were freed, so the cuts can't be collected from the bank again.
+# Without it (GridFill didn't run) the cuts are collected from the pool and the bank.
+function build_cut_export_input(cut_pool, MP, bank::AbstractVector, picks::AbstractVector, inputs::Dict, settings::Dict;
+                                run_id::String, cut_store::Union{CutTable,Nothing} = nothing)
+    pool_cuts, skipped = cut_store === nothing ? pool_optimality_cuts(cut_pool, MP, settings) : (nothing, pool_optimality_cuts(cut_pool, MP, settings; slopes = false)[2])
     meta = capacity_variable_metadata(inputs)
     S, F, K = length(inputs["Demand scenario probabilities"]), length(inputs["Gas price scenario probabilities"]), length(inputs["Weather scenario probabilities"])
     labels = vec(["D_$(s)_F_$(f)_W_$(k)" for s in 1:S, f in 1:F, k in 1:K])   # column-major, same as θ
-    return build_cut_export_input(pool_cuts, skipped, bank, picks; run_id = run_id, var_name = meta.name, var_resource = meta.resource,
+    return build_cut_export_input(something(cut_store, pool_cuts), skipped, bank, picks; run_id = run_id, var_name = meta.name, var_resource = meta.resource,
                                   var_zone = meta.zone, var_units = meta.units, scenario_label = labels,
                                   cvar_alpha = settings["Value-at-Risk percent"], seed = settings["Seed"],
                                   scaling_factor_cost = settings["Scaling factor cost"])
@@ -301,9 +259,10 @@ function dedupe_cuts(alpha::AbstractVector, beta::AbstractMatrix, xscale::Abstra
 end
 
 # Prune one subproblem's cuts; returns the kept cut indices (sorted) and the repair rounds used.
+# held_out_sets: any iterable of point sets (HeldOutBlends draws them one at a time).
 # Repair stops after `clean_rounds` held-out sets in a row expose no gap. One clean set isn't enough
 # evidence: gaps can sit in small regions of the blend space that a single sample easily misses.
-function prune_scenario(alpha::AbstractVector, beta::AbstractMatrix, probes::AbstractMatrix, held_out_sets::AbstractVector,
+function prune_scenario(alpha::AbstractVector, beta::AbstractMatrix, probes::AbstractMatrix, held_out_sets,
                         xscale::AbstractVector, near_tol::Real, gap_tol::Real, duplicate_tol::Real, clean_rounds::Int)
     kept = falses(length(alpha))
 
@@ -327,7 +286,7 @@ end
 
 # Prune one subproblem group and measure its final gaps on `test_blends`, which no repair round has
 # seen. Returns (kept cut indices, repair rounds used, relative gap at each test blend).
-function prune_group(alpha::AbstractVector, beta::AbstractMatrix, probes::AbstractMatrix, held_out_sets::AbstractVector,
+function prune_group(alpha::AbstractVector, beta::AbstractMatrix, probes::AbstractMatrix, held_out_sets,
                      test_blends::AbstractMatrix, xscale::AbstractVector, near_tol::Real, gap_tol::Real, duplicate_tol::Real, clean_rounds::Int)
     isempty(alpha) && return (kept = Int[], rounds = 0, gaps = Float64[])
     kept, rounds = prune_scenario(alpha, beta, probes, held_out_sets, xscale, near_tol, gap_tol, duplicate_tol, clean_rounds)
@@ -348,21 +307,47 @@ end
 
 # Prune every subproblem group with the given blend sets, one group at a time on this process.
 # Each block's max is held to the gap tolerance, so a scenario's sum over blocks is too.
-function prune_cut_table(table::CutTable, probes::AbstractMatrix, held_out_sets::AbstractVector, test_blends::AbstractMatrix,
+function prune_cut_table(table::CutTable, probes::AbstractMatrix, held_out_sets, test_blends::AbstractMatrix,
                          xscale::AbstractVector, near_tol::Real, gap_tol::Real, duplicate_tol::Real, clean_rounds::Int)
     results = [prune_group(table.alpha[g], table.beta[g], probes, held_out_sets, test_blends, xscale, near_tol, gap_tol, duplicate_tol, clean_rounds)
                for g in eachindex(table.alpha)]
     return summarize_pruning(results, gap_tol)
 end
 
+# The held-out sets of the coverage check, drawn one at a time from one stream (Xoshiro(seed + 1)):
+# iterating gives set 1, 2, ... up to "Max repair rounds", the same arrays a pre-built list held. Each
+# iteration starts the stream afresh, so every group sees the same sets, but only the current one
+# exists. Pre-building them all was 41 × 20,000 × 373 Float64 ≈ 2.4 GB per worker at 16 zones, ×64
+# workers at once: likely what OOM-killed the first 16-zone export.
+struct HeldOutBlends
+    X::Matrix{Float64}
+    cfg::NamedTuple
+    seed::Int
+end
+
+Base.length(h::HeldOutBlends) = h.cfg.max_repair_rounds
+Base.eltype(::Type{HeldOutBlends}) = Matrix{Float64}
+function Base.iterate(h::HeldOutBlends, state = (Xoshiro(h.seed + 1), 0))
+    rng, drawn = state
+    drawn >= length(h) && return nothing
+    return build_held_out_blends(h.X, h.cfg, rng), (rng, drawn + 1)
+end
+
+# The test blends: the next draw from the held-out stream after every held-out set
+function held_out_test_blends(X::AbstractMatrix, cfg, seed::Integer)
+    rng = Xoshiro(seed + 1)
+    for _ in 1:cfg.max_repair_rounds
+        build_held_out_blends(X, cfg, rng)    # drawn and dropped, to reach the same position in the stream
+    end
+    return build_held_out_blends(X, cfg, rng)
+end
+
 # Every blend set the pruning uses, rebuilt from the plans and the seed alone, so a worker can make
 # its own copy instead of receiving it. The held-out and test sets don't depend on the budget step,
 # so steps stay comparable; the probes shrink with step.density.
 function export_blend_sets(X::AbstractMatrix, cfg, density::Real, seed::Integer)
-    held_rng = Xoshiro(seed + 1)
-    held_out_sets = [build_held_out_blends(X, cfg, held_rng) for _ in 1:cfg.max_repair_rounds]
-    test_blends = build_held_out_blends(X, cfg, held_rng)
-    return (probes = build_probe_blends(X, cfg, density, Xoshiro(seed)), held_out_sets = held_out_sets, test_blends = test_blends)
+    return (probes = build_probe_blends(X, cfg, density, Xoshiro(seed)), held_out_sets = HeldOutBlends(Matrix{Float64}(X), cfg, seed),
+            test_blends = held_out_test_blends(X, cfg, seed))
 end
 
 # Pruning context for one budget step: built once per process (main, or each worker)
@@ -418,7 +403,7 @@ function map_cut_groups(build, args::Tuple, work, n_groups::Int, payload; parall
         @sync for pid in pids
             @async remotecall_wait(_clear_cut_export_ctx!, pid)
         end
-        @everywhere GC.gc()    # blocking on purpose: see the GC trap in CLAUDE.md
+        release_freed_memory!()    # blocking on purpose: see the GC trap in CLAUDE.md
     end
     return [r for r in results]
 end
@@ -566,7 +551,7 @@ function read_cut_h5(path::AbstractString)
         end
         rows = vec([findall((scenario .== s) .& (block .== b)) for s in 1:S, b in 1:B])   # group order s + (b−1)·S
         table = CutTable([alpha[r] for r in rows], [beta[:, r] for r in rows], [Int.(source[r]) for r in rows],
-                         [Int.(iteration[r]) for r in rows], [Int.(batch[r]) for r in rows], B)
+                         [Int.(iteration[r]) for r in rows], [Int.(batch[r]) for r in rows], B, read(f["meta/sources"]))
         return (cuts = table, plan_ids = read(f["plans/id"]), plan_x = Float64.(read(f["plans/x"])))
     end
 end
@@ -590,8 +575,16 @@ end
 
 #---- 5. Validate ---------------------------------------------------------------------------
 
-# The cuts that existed when GridFill batch b was aimed: everything from before b, in table order.
-cut_bank_before_batch(table::CutTable, b::Integer) = table_cut_bank(table, [table.batch[g] .< b for g in eachindex(table.alpha)])
+# The cuts that existed when GridFill batch b was aimed: everything from before b. Batches never
+# decrease along a group (see CutTable), so that's a prefix of each group: views, no copy.
+function cut_bank_before_batch(table::CutTable, b::Integer)
+    n_before = map(table.batch) do batch
+        issorted(batch) || error("cut_bank_before_batch: a group's batch numbers decrease; the table isn't in cut-store order.")
+        searchsortedfirst(batch, b) - 1
+    end
+    return CutBank([view(table.alpha[g], 1:n_before[g]) for g in eachindex(n_before)],
+                   [view(table.beta[g], :, 1:n_before[g]) for g in eachindex(n_before)], table.n_blocks)
+end
 
 # GridFill's reference points for batch b, exactly as the sampler built them: the plans solved
 # before b plus seeded random blends of them.
@@ -601,41 +594,47 @@ function replay_reference_points(plan_x::AbstractMatrix, plan_ok::AbstractVector
     return hcat(X, random_parent_blends(permutedims(X), prune_blends, Xoshiro(hash((seed, b)))))
 end
 
-replay_context(plan_x, plan_ok, plan_batch, seed, batches, prune_blends) =
-    (batches = batches, Xref = [replay_reference_points(plan_x, plan_ok, plan_batch, seed, b, prune_blends) for b in batches])
+# Small inputs only: each batch's reference points are rebuilt when a group needs them (holding all
+# of them was ~0.6 GB per worker at 16 zones). pick_x[i] holds batch i's picks, d × m_i.
+replay_context(plan_x, plan_ok, plan_batch, seed, batches, prune_blends, pick_x) =
+    (plan_x = plan_x, plan_ok = plan_ok, plan_batch = plan_batch, seed = seed, batches = batches, prune_blends = prune_blends, pick_x = pick_x)
 
-# For each batch, what prune_cuts keeps of group g's cuts from before that batch, as indices into
-# the group's full cut list. Same helper, same inputs as prune_cuts(cut_bank_before_batch(...)).
+# For each batch, group g's floor at that batch's picks: what prune_cuts kept of the group's cuts
+# from before the batch (same helper, same inputs as prune_cuts(cut_bank_before_batch(...))), then
+# the max over those cuts, the expression group_cut_values uses. −Inf where nothing was kept.
 function replay_group_task(ctx, g, (alpha, beta, batch))
     return map(eachindex(ctx.batches)) do i
         older = findall(batch .< ctx.batches[i])
-        isempty(older) ? Int[] : older[active_cut_indices(alpha[older], beta[:, older], ctx.Xref[i])]
+        isempty(older) && return fill(-Inf, size(ctx.pick_x[i], 2))
+        Xref = replay_reference_points(ctx.plan_x, ctx.plan_ok, ctx.plan_batch, ctx.seed, ctx.batches[i], ctx.prune_blends)
+        kept = older[active_cut_indices(alpha[older], beta[:, older], Xref)]
+        return vec(maximum(alpha[kept] .+ beta[:, kept]' * ctx.pick_x[i]; dims = 1))
     end
 end
 
 # Recomputes GF_LB_EV and GF_LB_CVaR by repeating exactly what the sampler did for each batch:
 # the same plans and cuts, the same prune_cuts with the same seeded blends, and the same clamp
 # inside blend_bracket. These logged bounds use a pruned subset of that batch's cuts, so this is
-# the only computation that can match them exactly. The pruning, which is nearly all the work,
-# runs per group (on the workers when there are any); the brackets are computed here.
+# the only computation that can match them exactly. Pruning and the per-group floors, nearly all the
+# work, run per group (on the workers when there are any); only the brackets are computed here.
 function replay_logged_bounds(input::CutExportInput; prune_blends::Int = GRIDFILL_TUNING.prune_blends,
                               parallel::Bool = cut_export_parallel_default())
     picks, table = input.picks, input.cuts
     lb_ev, lb_cvar = zeros(length(picks)), zeros(length(picks))
     batches = unique(pk.batch for pk in picks)
     isempty(batches) && return (lb_ev = lb_ev, lb_cvar = lb_cvar)
-    kept = map_cut_groups(replay_context, (input.plan_x, input.plan_ok, input.plan_batch, input.seed, batches, prune_blends),
-                          replay_group_task, length(table.alpha), g -> (table.alpha[g], table.beta[g], table.batch[g]); parallel = parallel)
+    members = [findall(pk -> pk.batch == b, picks) for b in batches]
+    pick_x = [reduce(hcat, [picks[m].x for m in ms]) for ms in members]
+    floors = map_cut_groups(replay_context, (input.plan_x, input.plan_ok, input.plan_batch, input.seed, batches, prune_blends, pick_x),
+                            replay_group_task, length(table.alpha), g -> (table.alpha[g], table.beta[g], table.batch[g]); parallel = parallel)
     for (i, b) in enumerate(batches)
         solved = findall(input.plan_ok .& (input.plan_batch .< b))
         index_of = Dict(input.plan_ids[j] => k for (k, j) in enumerate(solved))
-        cuts = CutBank([table.alpha[g][kept[g][i]] for g in eachindex(kept)], [table.beta[g][:, kept[g][i]] for g in eachindex(kept)], table.n_blocks)
-        members = findall(pk -> pk.batch == b, picks)
-        parents = reduce(vcat, [[index_of[name] for name in picks[m].parent_names]' for m in members])
-        W = reduce(vcat, [picks[m].weights' for m in members])
-        Xb = reduce(hcat, [picks[m].x for m in members])
-        br = blend_bracket(cuts, input.plan_θ[:, solved], zeros(length(solved)), input.p, input.cvar_alpha, parents, W, Xb)
-        lb_ev[members], lb_cvar[members] = br.lb_ev, br.lb_cvar
+        l = reduce(vcat, [floors[g][i]' for g in eachindex(floors)])     # groups × picks, as group_cut_values returns
+        parents = reduce(vcat, [[index_of[name] for name in picks[m].parent_names]' for m in members[i]])
+        W = reduce(vcat, [picks[m].weights' for m in members[i]])
+        br = bracket_from_floors(sum_over_blocks(l, table.n_blocks), input.plan_θ[:, solved], zeros(length(solved)), input.p, input.cvar_alpha, parents, W)
+        lb_ev[members[i]], lb_cvar[members[i]] = br.lb_ev, br.lb_cvar
     end
     return (lb_ev = lb_ev, lb_cvar = lb_cvar)
 end
@@ -781,6 +780,7 @@ function export_cut_archive(input::CutExportInput, folder::AbstractString, setti
     catch e
         @warn("Cut export: couldn't save the raw copy; continuing without one", exception = (e, catch_backtrace()))
     end
+    release_freed_memory!()
     log_memory_status("cut export: before pruning ($(n_table_cuts(input.cuts)) cuts, $(length(input.plan_ids)) plans)")
     prune_seconds = @elapsed tradeoff = write_within_budget(output_path, input, cfg; parallel = parallel)
     log_memory_status("cut export: before validation")

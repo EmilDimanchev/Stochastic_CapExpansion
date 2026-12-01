@@ -553,6 +553,31 @@ function gc_all_processes!(settings)
     return count(collected)
 end
 
+# A full collection on this process, then, on Linux, malloc_trim: glibc keeps freed memory for reuse
+# instead of returning it, so a process's RSS stays at its peak. In the 16-zone GridFill, main's RSS
+# sat ~190 GB above its live heap (one spontaneous trim dropped it from 226 to 123 GB), and the job's
+# memory is RSS, not live heap. Returns the bytes of RSS given back (0 where RSS can't be read).
+function _collect_and_trim()
+    before = process_memory()
+    GC.gc()
+    Sys.islinux() && ccall(:malloc_trim, Cint, (Csize_t,), 0)
+    after = process_memory()
+    return before.rss_is_peak ? 0 : before.rss - after.rss
+end
+
+# Blocking full collection and trim on every process (see _collect_and_trim), for the boundaries of
+# GridFill's stages and the cut export. Blocking on purpose, like @everywhere GC.gc(): see the GC trap
+# in CLAUDE.md. Not used per Benders iteration (gc_all_processes!), where the trim isn't needed.
+# Returns the total bytes of RSS given back.
+function release_freed_memory!()
+    pids = procs()
+    freed = zeros(Int, length(pids))
+    @sync for (i, pid) in enumerate(pids)
+        @async freed[i] = remotecall_fetch(_collect_and_trim, pid)
+    end
+    return sum(freed)
+end
+
 function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vector{Float64}, capacity_line::Vector{Float64}; minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
 
     block_results = Array{Dict{String, Any},4}(undef, size(SPs)...)
@@ -618,6 +643,10 @@ function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities:
     return [merge_block_results(r) for r in block_results]
 end
 
+# True when the per-scenario time series (generation/price/nse.csv) get written: both flags are on,
+# the same test write_results_benders applies before write_raw_scenario_results.
+writes_scenario_time_series(settings) = settings["Run settings"]["Write case files"] && settings["Write all scenarios flag"]
+
 function write_subproblem_results(ED::Model, inputs, settings; minimal_payload::Bool=false)
     output = Dict{String, Any}()
 
@@ -659,21 +688,18 @@ function write_subproblem_results(ED::Model, inputs, settings; minimal_payload::
     output["Cost by zone"] = value.(ED[:cost_by_zone]).*settings["Scaling factor cost"]
     output["Emissions by zone"] = value.(ED[:emissions_by_zone])
     output["Power price"] = dual.(ED[:power_balance]).*settings["Scaling factor cost"]./t_weights
-    nse_dual = dual.(ED[:max_load_shedding]).*settings["Scaling factor cost"]
-    #output["Max NSE dual"] = sum(max_nse[seg]*ED[:demand][t]*nse_dual[seg,t] for seg in 1:nse_segs, t in 1:T)
     generation = value.(ED[:g])
     output["Emissions"] = sum(t_weights[t]*generation[r,t]*co2_factors[r] for r in 1:G, t in 1:T)
-    output["Load shedding"] = value.(ED[:total_nse])
-    output["Net Flow"] = value.(ED[:flow])
-    if crm_flag
-        output["CRM dual"] = dual.(ED[:cCapacityResMargin]).*settings["Scaling factor cost"]./t_weights
-        output["CRM slack"] = value.(ED[:vCRMSlack])
-    end
-    sd = value.(ED[:served_demand]).*settings["Scaling factor demand"]
-    tb = value.(ED[:total_benefit]).*(settings["Scaling factor cost"]*settings["Scaling factor demand"])
-    #output["Consumer surplus"] = sum(t_weights[t]*(tb[t] - output["Power price"][t]*sum(sd[seg,t] for seg in 1:nse_segs)) for t in 1:T)
-    # Time-series outputs are large; only materialize when full scenario writes are requested.
-    if settings["Write all scenarios flag"]
+    # Hourly series other than the price are read only by write_raw_scenario_results, so they're only
+    # built when it will run. At 16 zones they're ~90% of a full payload (GridFill brought ~119 GB of
+    # them back to main per 64-sample batch, unused).
+    if writes_scenario_time_series(settings)
+        output["Load shedding"] = value.(ED[:total_nse])
+        output["Net Flow"] = value.(ED[:flow])
+        if crm_flag
+            output["CRM dual"] = dual.(ED[:cCapacityResMargin]).*settings["Scaling factor cost"]./t_weights
+            output["CRM slack"] = value.(ED[:vCRMSlack])
+        end
         output["Generation"] = generation
         if storage_flag
             output["Storage charging"] = value.(ED[:z_ch])

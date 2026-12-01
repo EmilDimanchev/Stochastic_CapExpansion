@@ -77,17 +77,24 @@ function cx_gridfill_input()
     iM in (iE, iR) || (bank[iM].name = "Risk_Weight_0.5")
     sampling = Dict{String,Any}("Samples" => 24, "Batch size" => 8, "Candidates" => 30, "Write gradients" => false,
                                 "GridFill" => Dict{String,Any}("Cell size" => 0.1, "Delta cap" => 1.1, "Per cell" => 2))
+    evaluated = FinalSolve[]          # copies with βb intact, to collect the cuts from scratch
     evaluator = (picks, SPs, inputs, settings, g) -> begin
         solved = [solve(pk.name, pk.x) for pk in picks]
+        append!(evaluated, deepcopy(solved))
         rows = [DataFrame(Name = [pk.name]) for pk in picks]
         rows, copy(rows), copy(rows), solved
     end
     tuning = merge(GRIDFILL_TUNING, (triples_per_aim = 3000, prune_blends = 300))
     picks = GridFillPick[]
+    store = Ref{Any}(nothing)
+    bank_before = deepcopy(bank)
     run_gridfill_sampling!(bank, nothing, nothing, nothing, Dict{String,Any}("Resources" => ["r1", "r2", "r3"], "Number of lines" => 1),
                            Dict{String,Any}("Value-at-Risk percent" => CX_ALPHA, "Seed" => 7, "Convergence tolerance" => 1e-9), sampling;
-                           tuning = tuning, evaluate = evaluator, parallel = false, pick_log = picks)
-    return cx_input(bank; picks = picks, seed = 7), picks, tuning, n0
+                           tuning = tuning, evaluate = evaluator, parallel = false, pick_log = picks, cut_store = store)
+    # The export input from GridFill's store (as the real run builds it), and from scratch for comparison
+    input = cx_input(bank; pool_cuts = store[], picks = picks, seed = 7)
+    scratch = cx_input(vcat(bank_before, evaluated); picks = picks, seed = 7)
+    return input, picks, tuning, n0, scratch, bank
 end
 
 @testset "Cut export" begin
@@ -161,9 +168,17 @@ end
         X = cx_input(bank).plan_x
         sets = export_blend_sets(X, cfg, 0.5, 7)
         held_rng = Xoshiro(8)
-        @test sets.held_out_sets == [build_held_out_blends(X, cfg, held_rng) for _ in 1:cfg.max_repair_rounds]
+        prebuilt = [build_held_out_blends(X, cfg, held_rng) for _ in 1:cfg.max_repair_rounds]
+        @test collect(sets.held_out_sets) == prebuilt                  # drawn lazily, the same sets
+        @test collect(sets.held_out_sets) == prebuilt                  # and again: each pass restarts the stream
+        @test length(sets.held_out_sets) == cfg.max_repair_rounds
+        @test first(sets.held_out_sets) == prebuilt[1]                 # a pass that stops early sees the same prefix
         @test sets.test_blends == build_held_out_blends(X, cfg, held_rng)
         @test sets.probes == build_probe_blends(X, cfg, 0.5, Xoshiro(7))
+        # Pruning on the lazy sets matches the pre-built list exactly
+        input = cx_input(bank; pool_cuts = cx_pool_cuts(tc, p))
+        lazy = prune_cut_table(input.cuts, sets.probes, sets.held_out_sets, sets.test_blends, ones(CX_D), cfg.near_active_tol, cfg.gap_tol, cfg.duplicate_tol, cfg.clean_rounds)
+        @test lazy == prune_cut_table(input.cuts, sets.probes, prebuilt, sets.test_blends, ones(CX_D), cfg.near_active_tol, cfg.gap_tol, cfg.duplicate_tol, cfg.clean_rounds)
     end
 
     @testset "Pruning: fewer cuts, a valid bound, gap below tolerance at fresh blends" begin
@@ -354,7 +369,7 @@ end
     end
 
     @testset "Validation: replay matches the sampler exactly, bounds are valid and tight" begin
-        input, picks, tuning, n0 = cx_gridfill_input()
+        input, picks, tuning, n0, scratch, bank_after = cx_gridfill_input()
         @test length(picks) > 8 && length(unique(pk.batch for pk in picks)) >= 2
 
         @test all(input.plan_batch[n0+1:end] .>= 1) && all(input.plan_batch[1:n0] .== 0)
@@ -374,6 +389,18 @@ end
         written = out.report.written.cuts
         first_batch = minimum(pk.batch for pk in picks)
         @test all(all(cut_bank_before_batch(written, first_batch).a[s] .== written.alpha[s][written.batch[s] .< first_batch]) for s in eachindex(written.alpha))
+        # The prefix views give the same floors as copying the masked cuts
+        Y = reduce(hcat, [pk.x for pk in picks])
+        for b in unique(pk.batch for pk in picks)
+            masked = table_cut_bank(input.cuts, [input.cuts.batch[g] .< b for g in eachindex(input.cuts.alpha)])
+            @test cut_values(cut_bank_before_batch(input.cuts, b), Y) == cut_values(masked, Y)
+        end
+
+        # GridFill's store is the input's cut table as-is, equal to collecting every cut from scratch
+        @test input.cuts.alpha == scratch.cuts.alpha && input.cuts.beta == scratch.cuts.beta && input.cuts.batch == scratch.cuts.batch
+        @test input.cuts.source == scratch.cuts.source && input.sources == scratch.sources && input.plan_batch == scratch.plan_batch
+        @test all(gradients_released(fs) for fs in bank_after if fs.ok)
+        @test_throws ErrorException cx_input(bank_after; picks = picks)       # its cuts can't be collected twice
     end
 
     @testset "An inexact cut above a plan's cost is reported" begin
@@ -390,7 +417,7 @@ end
 
     # Last, because it adds workers. Everything above runs serially.
     @testset "Workers: pruning and replay match the serial run, context cleared" begin
-        input, picks, tuning, _ = cx_gridfill_input()
+        input, picks, tuning = cx_gridfill_input()
         bank, tc, p = cx_bank()
         pool_input = cx_input(bank; pool_cuts = cx_pool_cuts(tc, p))
         cfg = cut_export_config(cx_settings())

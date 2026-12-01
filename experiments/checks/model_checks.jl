@@ -193,6 +193,43 @@ end
 
 #=========
 
+Subproblem payload (write_subproblem_results): the hourly series other than the price are only
+built when the case files' time series get written ("Write case files" and "Write all scenarios
+flag"). Without them the Summary rows (make_results_mapping_dfs) and the cut terms are unchanged.
+Serial subproblems, so each solve reads the settings passed to it.
+
+==========#
+
+function test_summary_payload(test_index = "summary_payload")
+    folder = joinpath("inputs", "Inputs_2z_7tech")
+    settings = load_settings(folder)
+    settings["Scenarios"]["Gas"]["Count"] = 1
+    settings["Scenarios"]["Weather"]["Count"] = 2
+    settings["Parallel flag"] = false
+    inputs = load_input_data(folder, settings)
+    with_series(on) = merge(settings, Dict{String,Any}("Write all scenarios flag" => true, "Run settings" => merge(settings["Run settings"], Dict{String,Any}("Write case files" => on))))
+    SPs = build_all_subproblems(inputs, with_series(false))
+    R, L = length(inputs["Resources"]), inputs["Number of lines"]
+    cap, line = 0.2 .* inputs["Capacity upper bounds"] .* rand(Xoshiro(3), R), 100 .* rand(Xoshiro(4), L)
+    full = run_all_subproblems(SPs, inputs, with_series(true), cap, line; minimal_payload = false)
+    lean = run_all_subproblems(SPs, inputs, with_series(false), cap, line; minimal_payload = false)
+    hourly = ("Generation", "Storage charging", "Storage discharging", "Load shedding", "Net Flow", "CRM dual", "CRM slack")
+    @assert all(haskey(full[1], k) for k in ("Generation", "Load shedding", "Net Flow")) "with the time series on, the hourly outputs should be there"
+    @assert !any(haskey(o, k) for o in lean for k in hourly) "with the time series off, only the price should be hourly"
+    @assert all(haskey(o, "Power price") for o in lean) "the Summary needs the price"
+    for k in ("SP objective", "capacity dual", "line dual", "Block SP objective", "Block capacity dual", "Cost by zone", "Emissions by zone", "Emissions", "Power price")
+        @assert all(a[k] == b[k] for (a, b) in zip(full, lean)) "$k differs with the time series off"
+    end
+    inv, inv_zone = investment_cost(vcat(cap, line), inputs)
+    rows(sps) = make_results_mapping_dfs(cap, line, sps, inv, inv_zone, 1.0, 1.0, inputs, with_series(false))
+    @assert all(isequal(a, b) for (a, b) in zip(rows(full), rows(lean))) "Summary rows differ with the time series off"
+    mb(x) = Base.summarysize(x) / 2^20
+    @info("[$(test_index)] PASSED: same Summary rows and cut terms; payload $(round(mb(full); digits = 2)) MB -> $(round(mb(lean); digits = 2)) MB for $(length(full)) scenarios.")
+    return true
+end
+
+#=========
+
 Batched subproblem test (src/model/benders/worker_functions.jl): run_subproblems_batch solves
 several capacity points with one call per worker over its own scenarios. Its objectives and
 duals must match run_all_subproblems point by point (one gas and weather scenario: 5 scenarios).
@@ -405,7 +442,8 @@ function test_temporal_blocks(test_index = "temporal_blocks")
     batch = run_subproblems_batch(SPs_par, inputs, parallel, caps, lines; minimal_payload = false)
     for i in 1:3, I in CartesianIndices(serial_5[i]), (label, res) in (("run_all_subproblems", on_workers), ("run_subproblems_batch", batch))
         @assert rel(res[i][I]["SP objective"], serial_5[i][I]["SP objective"]) <= 1e-6 "parallel $label, point $i, scenario $(Tuple(I)): objective differs from serial"
-        @assert size(res[i][I]["Generation"]) == size(serial_5[i][I]["Generation"]) "parallel $label: Generation shape differs"
+        @assert keys(res[i][I]) == keys(serial_5[i][I]) "parallel $label: output keys differ from serial"
+        haskey(serial_5[i][I], "Generation") && @assert size(res[i][I]["Generation"]) == size(serial_5[i][I]["Generation"]) "parallel $label: Generation shape differs"
     end
     check_cuts(on_workers, "parallel run_all_subproblems")
     check_cuts(batch, "parallel run_subproblems_batch")

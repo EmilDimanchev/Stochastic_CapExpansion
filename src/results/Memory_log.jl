@@ -11,14 +11,18 @@ memory, which is exactly the part that says where it was.
 
 The line holds:
   - main process: current resident memory (RSS), its peak so far, and the Julia GC heap still in use (live)
-  - workers: total and largest RSS and live heap, with the pid of the largest, and the largest peak RSS
-    so far (a stage's peak only shows up here, since the checkpoints run between stages)
+  - workers: total and largest private RSS and live heap, with the pid of the largest, and the largest
+    peak RSS so far (a stage's peak only shows up here, since the checkpoints run between stages).
+    Private RSS leaves out shared pages: a worker's RSS also counts its mapping of GridFill's shared
+    cut bank, which made the worker total ~1,100 GB while the job held ~700 GB. Main's RSS (which
+    holds the shared segment once) plus the workers' private RSS roughly adds up to the job's memory.
   - the job's memory use and limit, from its cgroup (job_memory; under Slurm this is what the OOM
     killer compares), or, where there is no cgroup limit (laptop), free memory on the machine
   - main process GC time: cumulative, and its share of the wall time since the previous checkpoint
 
-RSS is read from /proc/self/statm (Linux). Elsewhere (macOS) it falls back to Sys.maxrss(),
-the peak rather than the current value, and the line says "peak".
+RSS is read from /proc/self/statm (Linux): resident pages, and resident minus shared pages for the
+private figure. Elsewhere (macOS) both fall back to Sys.maxrss(), the peak rather than the current
+value, and the line says "peak".
 
 Worker figures need one remote call per worker, so only call this between stages, when the
 workers are idle: a worker in the middle of a long solve answers only when it's done.
@@ -27,16 +31,19 @@ workers are idle: a worker in the middle of a long solve answers only when it's 
 
 const MEMORY_LOG_LAST = Ref((wall_ns = UInt64(0), gc_ns = 0))
 
-# (rss bytes, rss_is_peak, GC live bytes) of the calling process
+# (rss bytes, private rss bytes, rss_is_peak, peak rss, GC live bytes) of the calling process
 function process_memory()
     rss, peak = Sys.maxrss(), true
+    private = rss
     try
         fields = split(read("/proc/self/statm", String))
-        rss = parse(Int, fields[2]) * ccall(:getpagesize, Cint, ())
+        page = ccall(:getpagesize, Cint, ())
+        rss = parse(Int, fields[2]) * page
+        private = rss - parse(Int, fields[3]) * page    # field 3: resident shared pages (files, shared memory)
         peak = false
     catch
     end
-    return (rss = Int(rss), rss_is_peak = peak, peak_rss = Int(Sys.maxrss()), live = Int(Base.gc_live_bytes()))
+    return (rss = Int(rss), private = Int(private), rss_is_peak = peak, peak_rss = Int(Sys.maxrss()), live = Int(Base.gc_live_bytes()))
 end
 
 gigabytes(bytes::Real) = bytes / 1024^3
@@ -112,13 +119,13 @@ function log_memory_status(label::AbstractString; include_workers::Bool = true)
     w_rss_total = w_rss_max = w_live_total = w_live_max = 0
     w_rss_pid = 0
     if !isempty(mems)
-        rss = [m.rss for m in mems]
+        rss = [m.private for m in mems]
         live = [m.live for m in mems]
         w_rss_total, w_live_total = sum(rss), sum(live)
         i = argmax(rss)
         w_rss_max, w_rss_pid, w_live_max = rss[i], pids[i], maximum(live)
         w_peak_max = maximum(m.peak_rss for m in mems)
-        push!(parts, @sprintf("%d workers: rss%s total %.2f GB, max %.2f GB (pid %d), largest peak so far %.2f GB; live total %.2f GB, max %.2f GB",
+        push!(parts, @sprintf("%d workers: private rss%s total %.2f GB, max %.2f GB (pid %d), largest peak so far %.2f GB; live total %.2f GB, max %.2f GB",
                               length(pids), peak_tag(mems[i]), gigabytes(w_rss_total), gigabytes(w_rss_max), w_rss_pid,
                               gigabytes(w_peak_max), gigabytes(w_live_total), gigabytes(w_live_max)))
     end
@@ -129,6 +136,7 @@ function log_memory_status(label::AbstractString; include_workers::Bool = true)
                                    @sprintf("main GC %.1f s total, %.0f%% of the last %.0f s", gc_ns / 1e9, 100 * gc_share, since_s))
     @info(join(parts, "|"))
     flush(stdout); flush(stderr)
+    # worker_rss_*: private RSS (see the header)
     return (main = main, workers = mems, pids = pids, job = job, worker_rss_total = w_rss_total, worker_rss_max = w_rss_max,
             worker_rss_max_pid = w_rss_pid, worker_live_total = w_live_total, worker_live_max = w_live_max, gc_share = gc_share)
 end

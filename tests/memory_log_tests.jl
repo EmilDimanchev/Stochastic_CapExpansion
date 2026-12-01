@@ -26,7 +26,9 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
             @test all(remotecall_fetch(() -> LinearAlgebra.BLAS.get_num_threads(), pid) == 1 for pid in workers())
             r = log_memory_status("unit test, with workers")
             @test length(r.workers) == nworkers() == length(r.pids)
-            @test all(m.rss > 0 && m.live > 0 for m in r.workers)
+            @test all(m.rss > 0 && m.live > 0 && 0 < m.private <= m.rss for m in r.workers)
+            @test r.worker_rss_total == sum(m.private for m in r.workers)     # the line reports private RSS
+            @test release_freed_memory!() >= 0                                 # every process collects (and trims on Linux)
             @test r.worker_rss_total >= r.worker_rss_max > 0
             @test r.worker_rss_max_pid in workers()
         finally
