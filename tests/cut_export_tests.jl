@@ -25,7 +25,8 @@ const CX_FOLDER = mktempdir()
 const CX_SETTINGS = Dict{String,Any}("Export cuts" => true, "3-parent blends" => 1500, "2-parent blends" => 400, "Sparse blends" => 200,
                                      "Max sparse parents" => 6, "Held-out blends" => 500, "Max repair rounds" => 10, "Clean rounds required" => 2, "Gap tolerance" => 1e-4,
                                      "Near-active tolerance" => 1e-5, "Duplicate tolerance" => 1e-8, "Float32 tolerance" => 1e-5,
-                                     "Validity tolerance" => 1e-6, "Sparse density threshold" => 0.3, "Target MB" => 25, "Hard cap MB" => 50)
+                                     "Validity tolerance" => 1e-6, "Sparse density threshold" => 0.3, "Target MB" => 25, "Hard cap MB" => 50,
+                                     "Save raw copy" => true)
 cx_settings(; kwargs...) = merge(CX_SETTINGS, Dict{String,Any}(string(k) => v for (k, v) in kwargs))
 
 # True cost of scenario s at each column of X
@@ -366,6 +367,19 @@ end
         # ...and that retry works without the model
         retry_out = export_cut_archive_from_raw(joinpath(folder, "a_raw.jls"), folder, cx_settings(); file_stem = "a")
         @test isfile(retry_out.path) && !isfile(joinpath(folder, "a_raw.jls"))
+
+        # without the raw copy, a failure leaves nothing behind
+        folder = joinpath(CX_FOLDER, "no_raw")
+        @test_throws ErrorException export_cut_archive(input, folder, cx_settings(; var"Target MB" = 1e-6, var"Hard cap MB" = 1e-6, var"Save raw copy" = false); file_stem = "a")
+        @test isempty(readdir(folder))
+
+        # a write that fails partway (here: the candidate path is taken) removes the .h5 a step had
+        # already written, unvalidated, as well as the candidate
+        folder = joinpath(CX_FOLDER, "write_fails")
+        mkpath(joinpath(folder, "a.h5.tmp"))
+        write(joinpath(folder, "a.h5"), "an earlier budget step's file")
+        @test_throws Exception export_cut_archive(input, folder, cx_settings(; var"Save raw copy" = false); file_stem = "a")
+        @test isempty(readdir(folder))
     end
 
     @testset "Validation: replay matches the sampler exactly, bounds are valid and tight" begin

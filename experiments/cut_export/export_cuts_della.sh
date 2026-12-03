@@ -19,8 +19,9 @@
 #             A second budget step (file over 25 MB) repeats the pruning.
 #   - Memory: main holds the cuts (about 240 MB for 2M cuts); each worker rebuilds the blend sets
 #             (about 95 MB) and a few hundred KB of cuts per call. Cleared when the export ends.
-#   - Disk:   a raw copy of about 100 MB while the export runs; removed on success, kept on failure.
-#             To prune it again without the model:
+#   - Disk:   the archive plus one candidate file of similar size while the budget steps run. With
+#             "Save raw copy: true" (2-zone default; off at 16 zones, where it is about 14 GB), also a
+#             raw copy of about 100 MB, removed on success and kept on failure. To prune it again without the model:
 #               export_cut_archive_from_raw(raw_path, summary_folder, settings["Cut export settings"]; file_stem = "cut_archive_GridFill")
 #
 #SBATCH --job-name=GridFill_cut_export

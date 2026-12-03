@@ -143,6 +143,7 @@ Cut export settings: # pruned cut archive for the Grid Options Explorer, see src
   Sparse density threshold: 0.3 # store beta as CSR below this density
   Target MB: 25 # above this, shrink: drop near-active cuts, then halve the probes, then loosen the gap tolerance
   Hard cap MB: 50 # above this after every shrink step, no file is written (never truncated)
+  Save raw copy: true # keep Summary/cut_archive_<Summary name>_raw.jls while the export runs (removed on success), so a failed export can be rerun with export_cut_archive_from_raw
 
 # Scenarios: Count points evenly spaced from Low to High, weighted by the Distribution
 # (Uniform, Triangular, Normal or LogNormal). Demand values are fractions of each zone's reference peak; Gas values are $/MMBtu.

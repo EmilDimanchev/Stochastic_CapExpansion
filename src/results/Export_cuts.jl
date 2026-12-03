@@ -15,7 +15,8 @@ This file picks the few cuts that matter for such blends and writes them to one 
 
 Flow (export_cut_archive):
   1. collect   pool cuts + final-solve cuts, unscaled and grouped by subproblem (scenario × block)
-  2. save      a temporary raw copy, so a failure here can't lose the cuts of a long run
+  2. save      optionally ("Save raw copy"), a temporary raw copy, so a failed export can be rerun
+               without the model. It holds every cut, so it is large at scale (about 14 GB at 16 zones).
   3. prune     one subproblem at a time, on the workers when there are any (map_cut_groups):
                  dedupe -> keep cuts active at probe blends -> check held-out blends -> repair.
                The repair rounds dominate: each evaluates every cut of the subproblem at a fresh
@@ -134,7 +135,8 @@ function cut_export_config(settings::AbstractDict)
             gap_tol = Float64(settings["Gap tolerance"]), near_active_tol = Float64(settings["Near-active tolerance"]),
             duplicate_tol = Float64(settings["Duplicate tolerance"]), float32_tol = Float64(settings["Float32 tolerance"]),
             validity_tol = Float64(settings["Validity tolerance"]), sparse_density = Float64(settings["Sparse density threshold"]),
-            target_mb = Float64(settings["Target MB"]), hard_cap_mb = Float64(settings["Hard cap MB"]))
+            target_mb = Float64(settings["Target MB"]), hard_cap_mb = Float64(settings["Hard cap MB"]),
+            save_raw = Bool(settings["Save raw copy"]))
 end
 
 #---- 3. Prune ------------------------------------------------------------------------------
@@ -766,8 +768,9 @@ function write_within_budget(output_path::AbstractString, input::CutExportInput,
     return rows
 end
 
-# Runs the whole export and writes <file_stem>.h5 in `folder`. The raw copy is removed on success
-# and left in place on failure; rerun with export_cut_archive_from_raw.
+# Runs the whole export and writes <file_stem>.h5 in `folder`. On failure it removes its .h5 and .tmp
+# files and rethrows. With "Save raw copy", the raw copy is removed on success and left in place on
+# failure; rerun with export_cut_archive_from_raw.
 function export_cut_archive(input::CutExportInput, folder::AbstractString, settings::AbstractDict;
                             file_stem::AbstractString = "cut_archive", prune_blends::Int = GRIDFILL_TUNING.prune_blends,
                             parallel::Bool = cut_export_parallel_default())
@@ -775,21 +778,33 @@ function export_cut_archive(input::CutExportInput, folder::AbstractString, setti
     mkpath(folder)
     raw_path = joinpath(folder, file_stem * "_raw.jls")
     output_path = joinpath(folder, file_stem * ".h5")
-    try
-        serialize(raw_path, input)
-    catch e
-        @warn("Cut export: couldn't save the raw copy; continuing without one", exception = (e, catch_backtrace()))
+    if cfg.save_raw
+        try
+            serialize(raw_path, input)
+        catch e
+            rm(raw_path; force = true)   # a partial copy can't be read back and only takes disk
+            @warn("Cut export: couldn't save the raw copy; continuing without one", exception = (e, catch_backtrace()))
+        end
     end
     release_freed_memory!()
     log_memory_status("cut export: before pruning ($(n_table_cuts(input.cuts)) cuts, $(length(input.plan_ids)) plans)")
-    prune_seconds = @elapsed tradeoff = write_within_budget(output_path, input, cfg; parallel = parallel)
-    log_memory_status("cut export: before validation")
-    validate_seconds = @elapsed report = validate_export(output_path, input, cfg; prune_blends = prune_blends, parallel = parallel)
-    @info(@sprintf("Cut export: pruning and writing %.1f s, validation %.1f s", prune_seconds, validate_seconds))
-    HDF5.h5open(output_path, "r+") do f
-        f["meta/budget_tradeoff"] = tradeoff
-        f["meta/validation_report"] = report.lines
+    # A failure anywhere below leaves an unvalidated .h5 (possibly over the hard cap) and a partial
+    # .tmp candidate; both are removed so the only file a failed export leaves is the raw copy.
+    local tradeoff, report, prune_seconds, validate_seconds
+    try
+        prune_seconds = @elapsed tradeoff = write_within_budget(output_path, input, cfg; parallel = parallel)
+        log_memory_status("cut export: before validation")
+        validate_seconds = @elapsed report = validate_export(output_path, input, cfg; prune_blends = prune_blends, parallel = parallel)
+        HDF5.h5open(output_path, "r+") do f
+            f["meta/budget_tradeoff"] = tradeoff
+            f["meta/validation_report"] = report.lines
+        end
+    catch
+        rm(output_path; force = true)
+        rm(output_path * ".tmp"; force = true)
+        rethrow()
     end
+    @info(@sprintf("Cut export: pruning and writing %.1f s, validation %.1f s", prune_seconds, validate_seconds))
     println(join(report.lines, "\n"))
     println("Size vs gap at each budget step:\n" * join(tradeoff, "\n"))
     rm(raw_path; force = true)

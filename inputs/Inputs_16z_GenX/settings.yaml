@@ -139,8 +139,11 @@ Cut export settings: # pruned cut archive for the Grid Options Explorer, see src
   Float32 tolerance: 1.0e-5 # max relative LB change at any plan from storing beta and x as Float32, else Float64
   Validity tolerance: 1.0e-6 # a cut may exceed a plan's solved op cost by this relative amount before it is reported
   Sparse density threshold: 0.3 # store beta as CSR below this density
-  Target MB: 25 # above this, shrink: drop near-active cuts, then halve the probes, then loosen the gap tolerance
-  Hard cap MB: 50 # above this after every shrink step, no file is written (never truncated)
+  Target MB: 1000 # above this, shrink: drop near-active cuts, then halve the probes, then loosen the gap tolerance.
+                  # At 16 zones pruning keeps most cuts: the first Della export's first step left 4.05M of 4.54M (3.58 GB).
+  Hard cap MB: 4000 # above this after every shrink step, no file is written (never truncated)
+  Save raw copy: false # true: keep Summary/cut_archive_<Summary name>_raw.jls during the export for export_cut_archive_from_raw.
+                       # About 14 GB at 16 zones, which with the candidate files went over the Della home quota.
 
 # Scenarios: Count points evenly spaced from Low to High, weighted by the Distribution
 # (Uniform, Triangular, Normal or LogNormal). Demand values are fractions of each zone's reference peak; Gas values are $/MMBtu.
