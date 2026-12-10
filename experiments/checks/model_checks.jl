@@ -157,7 +157,7 @@ the *_eval files are covered too.
 function test_case_file_flag(test_index = "case_file_flag")
     probs = [0.5, 0.5]
     sp(x) = Dict{String,Any}("Power price" => fill(x, 2, 1), "Cost by zone" => [x], "Emissions by zone" => [x], "Emissions" => x,
-                             "SP objective" => x, "Generation" => fill(x, 1, 2), "Load shedding" => fill(0.0, 2, 1))
+                             "SP objective" => x, "Generation" => fill(x, 1, 2), "Load shedding" => fill(0.0, 2, 1), "Non-served energy" => 10x)
     SPs = reshape([sp(1.0), sp(2.0)], 2, 1, 1)
     inputs = Dict{String,Any}("Demand scenario probabilities" => probs, "Gas price scenario probabilities" => [1.0], "Weather scenario probabilities" => [1.0],
                               "Full Demand scenario probabilities" => probs, "Full Gas price scenario probabilities" => [1.0], "Full Weather scenario probabilities" => [1.0],
@@ -177,6 +177,10 @@ function test_case_file_flag(test_index = "case_file_flag")
     @assert !isdir(folder_off) "off should not create the case folder"
     @assert all(a == b for (a, b) in zip(dfs_on, dfs_off)) "the flag should not change what feeds the Summary"
     @assert count(startswith("OperatingCost_D_"), names(dfs_off[2])) == 2 "per-scenario Summary columns follow \"Write all scenarios flag\", not this flag"
+
+    for prefix in ("NSE_D_", "NSE_Eval_D_"), s in 1:2
+        @assert dfs_off[2][1, "$(prefix)$(s)_F_1_W_1"] == SPs[s,1,1]["Non-served energy"] "$(prefix)$(s)_F_1_W_1 should hold its scenario's NSE"
+    end
 
     # Gradients.csv lives in the case folders, so the flag also turns it off, without touching the caller's settings
     base = load_settings(joinpath("inputs", "Inputs_2z_7tech"))
@@ -217,7 +221,7 @@ function test_summary_payload(test_index = "summary_payload")
     @assert all(haskey(full[1], k) for k in ("Generation", "Load shedding", "Net Flow")) "with the time series on, the hourly outputs should be there"
     @assert !any(haskey(o, k) for o in lean for k in hourly) "with the time series off, only the price should be hourly"
     @assert all(haskey(o, "Power price") for o in lean) "the Summary needs the price"
-    for k in ("SP objective", "capacity dual", "line dual", "Block SP objective", "Block capacity dual", "Cost by zone", "Emissions by zone", "Emissions", "Power price")
+    for k in ("SP objective", "capacity dual", "line dual", "Block SP objective", "Block capacity dual", "Cost by zone", "Emissions by zone", "Emissions", "Non-served energy", "Power price")
         @assert all(a[k] == b[k] for (a, b) in zip(full, lean)) "$k differs with the time series off"
     end
     inv, inv_zone = investment_cost(vcat(cap, line), inputs)
@@ -337,6 +341,7 @@ function test_cost_by_zone(test_index = "cost_by_zone")
     for crm_flag in (true, false)
         settings = load_settings(inputs_folder)
         settings["CRM flag"] = crm_flag
+        settings["Run settings"]["Write case files"] = true   # so the hourly series come back
         inputs = load_input_data(inputs_folder, settings)
         SP = build_subproblem(inputs, settings, [5, 1, 1])
         set_subproblem_capacity!(SP, fill(1500.0, length(inputs["Resources"])), fill(500.0, inputs["Number of lines"]))
@@ -344,6 +349,8 @@ function test_cost_by_zone(test_index = "cost_by_zone")
 
         @assert output["coeff"] == 1 "subproblem did not solve to optimality"
         @assert sum(output["Load shedding"]) > 0 "test point should shed load"
+        hourly_nse = sum(inputs["Period weights"][:, 1] .* output["Load shedding"])
+        @assert isapprox(output["Non-served energy"], hourly_nse; rtol = 1e-9) "annual NSE is $(output["Non-served energy"]), hourly series sum to $hourly_nse"
         @assert sum(value.(SP[:g])) > 0 "test point should generate"
         crm_flag && @assert sum(output["CRM slack"]) > 0 "test point should use CRM slack"
         total = sum(output["Cost by zone"])
@@ -376,6 +383,7 @@ function test_temporal_blocks(test_index = "temporal_blocks")
     settings["Scenarios"]["Gas"]["Count"] = 1
     settings["Scenarios"]["Weather"]["Count"] = 2
     settings["Scenarios"]["Demand"]["Count"] = 3
+    settings["Run settings"]["Write case files"] = true   # so the hourly series come back
     inputs = load_input_data(folder, settings)
     R, L = length(inputs["Resources"]), inputs["Number of lines"]
     ub = inputs["Capacity upper bounds"]
@@ -421,6 +429,8 @@ function test_temporal_blocks(test_index = "temporal_blocks")
             @assert rel(a["SP objective"], b["SP objective"]) <= 1e-6 "$where_: objective $(a["SP objective"]) vs $(b["SP objective"])"
             # Zonal splits and emissions aren't unique (e.g. equally cheap flows), so only the total is exact
             @assert rel(sum(a["Cost by zone"]), a["SP objective"]) <= 1e-6 "$where_: cost by zone doesn't sum to the objective"
+            hourly_nse = sum(inputs["Period weights"][:, I[3]] .* a["Load shedding"])
+            @assert rel(a["Non-served energy"], hourly_nse) <= 1e-9 "$where_: annual NSE is $(a["Non-served energy"]), hourly series sum to $hourly_nse"
             max_split_gap = max(max_split_gap, maximum(abs.(a["Cost by zone"] - b["Cost by zone"])) / max(1.0, b["SP objective"]))
             max_emissions_gap = max(max_emissions_gap, rel(a["Emissions"], b["Emissions"]))
             for key in ("Generation", "Power price", "Load shedding", "Net Flow", "CRM dual", "CRM slack", "Storage charging", "Storage discharging")

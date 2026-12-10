@@ -255,6 +255,7 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
         for s in 1:S, f in 1:F, k in 1:K
             insertcols!(df_emissions, string("Emissions_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["Emissions"])
             insertcols!(df_syscost, string("OperatingCost_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["SP objective"])
+            insertcols!(df_syscost, string("NSE_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["Non-served energy"])
             for z in 1:Z
                 insertcols!(df_syscost, string("avgPowerPrice_by_zone_D_", s, "_F_", f, "_W_", k, "_Zone", z) => sum(SPs_output[s,f,k]["Power price"][:,z])/length(SPs_output[1,1,1]["Power price"][:,z]))
             end
@@ -305,6 +306,7 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
             for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval
                 insertcols!(df_emissions, string("Emissions_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["Emissions"])
                 insertcols!(df_syscost, string("OperatingCost_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["SP objective"])
+                insertcols!(df_syscost, string("NSE_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["Non-served energy"])
                 for z in 1:Z
                     insertcols!(df_syscost, string("avgPowerPrice_by_zone_Eval_D_", s, "_F_", f, "_W_", k, "_Zone", z) => sum(eval_SPs[s,f,k]["Power price"][:,z])/length(eval_SPs[1,1,1]["Power price"][:,z]))
                 end
