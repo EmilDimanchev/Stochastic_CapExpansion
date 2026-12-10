@@ -26,7 +26,7 @@ const CX_SETTINGS = Dict{String,Any}("Export cuts" => true, "3-parent blends" =>
                                      "Max sparse parents" => 6, "Held-out blends" => 500, "Max repair rounds" => 10, "Clean rounds required" => 2, "Gap tolerance" => 1e-4,
                                      "Near-active tolerance" => 1e-5, "Duplicate tolerance" => 1e-8, "Float32 tolerance" => 1e-5,
                                      "Validity tolerance" => 1e-6, "Sparse density threshold" => 0.3, "Target MB" => 25, "Hard cap MB" => 50,
-                                     "Save raw copy" => true)
+                                     "Save raw copy" => true, "Distillation" => "cuts")
 cx_settings(; kwargs...) = merge(CX_SETTINGS, Dict{String,Any}(string(k) => v for (k, v) in kwargs))
 
 # True cost of scenario s at each column of X
@@ -347,6 +347,103 @@ end
         @test all(cut_values(table_cut_bank(input.cuts), Y) .>= cut_values(summed, Y) .- 1e-9)
     end
 
+    @testset "Planes: exact at the plans, valid elsewhere, with one block or several" begin
+        S = 4
+        for B in (1, 3)
+            rng = Xoshiro(31 + B)
+            tc = toy_cost(rng, S * B, 15, CX_D)
+            p = [0.1, 0.2, 0.3, 0.4]
+            bank = [toy_block_solve("Plan_$i", 30 .* rand(rng, CX_D), tc, p, B) for i in 1:25]
+            input = cx_input(bank)
+            X, Y = input.plan_x, 30 .* rand(Xoshiro(5), CX_D, 300)
+            planes = distill_planes(input.cuts, X, input.plan_ids, input.plan_batch)
+            bank_of(t) = table_cut_bank(t)
+            @test planes.n_blocks == 1 && length.(planes.alpha) == fill(25, S)
+            @test all(planes.alpha[s][j] + dot(planes.beta[s][:, j], X[:, j]) ≈ input.plan_θ[s, j] for s in 1:S, j in 1:25)
+            @test scenario_floors(input.cuts, Y) ≈ cut_values(bank_of(input.cuts), Y)
+            archive, distilled = scenario_floors(input.cuts, Y), scenario_floors(planes, Y)
+            truth = reduce(hcat, [toy_block_solve("y", y, tc, p, B).θ for y in eachcol(Y)])
+            @test all(distilled .<= archive .+ 1e-9) && all(distilled .<= truth .+ 1e-9)
+            # one block: the plans' own cuts are all there are, so nothing is lost; several: something is
+            @test B == 1 ? distilled ≈ archive : any(distilled .< archive .- 1e-6)
+
+            # EV and CVaR planes: exact at the plans, below the same statistic of the scenario floors elsewhere
+            summary = summary_planes(planes, input.plan_θ, p, CX_ALPHA)
+            floor_at(plane, Z) = best_cut_at(plane.alpha, plane.beta, Z)[1]
+            @test floor_at(summary.ev, X) ≈ vec(p' * input.plan_θ) && floor_at(summary.cvar, X) ≈ cvar_columns(input.plan_θ, p, CX_ALPHA)
+            @test all(floor_at(summary.ev, Y) .<= vec(p' * distilled) .+ 1e-9)
+            @test all(floor_at(summary.cvar, Y) .<= cvar_columns(truth, p, CX_ALPHA) .+ 1e-9)
+
+            loss = plane_loss(input.cuts, planes, summary, Y, p, CX_ALPHA)
+            @test loss.scenario.max ≈ maximum((archive .- distilled) ./ archive) atol = 1e-12
+            @test loss.ev_summary.mean >= loss.ev.mean - 1e-12 && loss.n_blends == 300
+        end
+    end
+
+    @testset "Planes: constant capacities fold into the intercepts exactly" begin
+        bank, tc, p = cx_bank()
+        foreach(fs -> (fs.x[2] = 12.5), bank)
+        bank = [cx_solve(fs.name, fs.x, tc, p) for fs in bank]
+        input = cx_input(bank)
+        planes, unfolded = (distill_planes(input.cuts, input.plan_x, input.plan_ids, input.plan_batch) for _ in 1:2)
+        @test fold_constant_capacities!(planes, input.plan_x) == [false, true, false, false]
+        @test all(iszero(b[2, :]) for b in planes.beta)
+        blends = random_blends(input.plan_x, 100, 3, Xoshiro(1))
+        @test scenario_floors(planes, blends) ≈ scenario_floors(unfolded, blends)
+    end
+
+    @testset "Planes: calibration leaves each sample's own plane out" begin
+        @test fit_floor_fraction([0.0, 1.0], [2.0, 5.0], [0.5, 2.0]).fraction ≈ 0.25
+        @test fit_floor_fraction([0.0, 0.0], [2.0, 4.0], [1.0, 1.0]).fraction ≈ (2 + 4) / 20
+        @test fit_floor_fraction([1.0], [1.0], [1.0]).fraction == 0.0
+
+        # θ(x) = x²/100 on one capacity: the parents at 0, 10, 20 and the sample at 5
+        square(name, x) = FinalSolve(name, [x], [x^2 / 100], fill(2x / 100, 1, 1), [1.0], 0.0, true)
+        bank = [square("a", 0.0), square("b", 10.0), square("c", 20.0), square("sample", 5.0)]
+        pick(parents, w) = GridFillPick("sample", 1, (1, 1), [0.0, 0.0], parents, w, [5.0], 0.0, 0.0, zeros(6)..., [0.0, 0.0], 1, 1)
+        input = cx_input(bank)
+        planes = distill_planes(input.cuts, input.plan_x, input.plan_ids, input.plan_batch)
+        summary = summary_planes(planes, input.plan_θ, input.p, CX_ALPHA)
+        calibrate(picks) = calibrate_planes(planes, summary, input.plan_x, input.plan_θ, input.plan_ids, picks, input.p, CX_ALPHA)
+        # Without the sample's plane the floor at 5 is 0 (both neighbours' tangents), the ceiling 0.5, the truth 0.25
+        c = calibrate([pick(["a", "b", "c"], [0.5, 0.5, 0.0])])
+        @test c.n_samples == 1 && c.ev.fraction ≈ 0.5 && c.cvar.fraction ≈ 0.5 && c.ev_summary.fraction ≈ 0.5 && c.ev.error_max < 1e-12
+        @test calibrate(GridFillPick[]) === nothing
+        @test calibrate([pick(["a", "b", "missing"], [0.5, 0.5, 0.0])]) === nothing
+    end
+
+    @testset "Planes: the file, through the same reader and checks" begin
+        input, picks, tuning = cx_gridfill_input()
+        out = export_cut_archive(input, joinpath(CX_FOLDER, "planes"), cx_settings(; Distillation = "planes"); file_stem = "a", prune_blends = tuning.prune_blends)
+        S, N = length(input.p), length(input.plan_ids)
+        @test out.report.replay_diff.ev == (0.0, 0.0) && out.report.violations_file == 0 && out.report.max_slack < 1e-5
+        @test !isfile(joinpath(CX_FOLDER, "planes", "a_raw.jls"))
+        HDF5.h5open(out.path, "r") do f
+            @test read(f["meta/distillation"]) == "planes" && read(f["meta/n_blocks"]) == 1
+            @test read(f["meta/pruned_cuts_total"]) == S * N && read(f["meta/raw_cuts_total"]) == n_table_cuts(input.cuts)
+            @test read(f["meta/pruned_cuts_per_subproblem"]) == fill(N, S)
+            @test read(f["meta/sources"]) == input.plan_ids && read(f["cuts/source"])[1:N] == 1:N
+            @test read(f["vars/folded"]) == zeros(Int8, CX_D)
+            @test size(read(f["summary_planes/ev/beta"])) == (CX_D, N) && length(read(f["summary_planes/cvar/alpha"])) == N
+            @test read(f["meta/calibration/n_samples"]) == length(picks) && -1e-9 <= read(f["meta/calibration/ev/fraction"]) <= 1 + 1e-9
+            @test read(f["meta/plane_loss/scenario/max"]) >= 0
+            @test !haskey(f["meta"], "pruning")
+            report = read(f["meta/validation_report"])
+            @test "Distillation: planes" in report && !any(contains("pruned file at that batch"), report)
+        end
+
+        # failed plans get no plane
+        bank, tc, p = cx_bank()
+        bank[4].ok = false
+        failed = export_cut_archive(cx_input(bank), joinpath(CX_FOLDER, "planes_failed"), cx_settings(; Distillation = "planes"); file_stem = "a")
+        HDF5.h5open(f -> @test(read(f["meta/pruned_cuts_per_subproblem"]) == fill(39, 6) && !("Plan_4" in read(f["meta/sources"]))), failed.path, "r")
+
+        # over the hard cap: no file
+        folder = joinpath(CX_FOLDER, "planes_cap")
+        @test_throws ErrorException export_cut_archive(input, folder, cx_settings(; Distillation = "planes", var"Hard cap MB" = 1e-6, var"Save raw copy" = false); file_stem = "a")
+        @test isempty(readdir(folder))
+    end
+
     @testset "Budget: shrink order, tradeoff reported, and a cap that can't be met writes nothing" begin
         bank, tc, p = cx_bank()
         input = cx_input(bank; pool_cuts = cx_pool_cuts(tc, p))
@@ -427,6 +524,8 @@ end
 
     @testset "Settings: a missing key fails loudly" begin
         @test_throws KeyError cut_export_config(delete!(copy(CX_SETTINGS), "Gap tolerance"))
+        @test_throws KeyError cut_export_config(delete!(copy(CX_SETTINGS), "Distillation"))
+        @test_throws ErrorException cut_export_config(cx_settings(; Distillation = "plane"))
     end
 
     # Last, because it adds workers. Everything above runs serially.

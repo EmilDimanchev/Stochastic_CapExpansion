@@ -9,11 +9,15 @@
 #   - Pull this branch so inputs/Inputs_2z_7tech/settings.yaml has the "Cut export settings" block.
 #     A missing block stops the run at startup, not at the end.
 #
+# "Distillation" in the cut export settings picks the method. "planes" (16-zone default) sums each
+# scenario's best block cuts at each plan: one pass over the cuts on main, expected to take minutes.
+# The notes below are for "cuts" (2-zone default).
+#
 # What the export adds to the job. The first 2-zone run (125 scenarios × 5 blocks, about 3,200 raw
 # cuts per subproblem, 2,661 plans) took 2.9 h to prune and 28 min to validate, all on the main
 # process. Pruning and the validation replay now run one subproblem per remote call on the workers,
 # so expect minutes with 64 workers; check the "pruned in ... s" and "repair rounds" columns of the
-# "Cut export budget step" line and the "Cut export: pruning and writing" line.
+# "Cut export budget step" line and the "Cut export: distilling and writing" line.
 #   - Time:   repair rounds dominate: each evaluates every cut of a subproblem at "Held-out blends"
 #             points, up to "Max repair rounds" times (the first run averaged about 30 of 40).
 #             A second budget step (file over 25 MB) repeats the pruning.

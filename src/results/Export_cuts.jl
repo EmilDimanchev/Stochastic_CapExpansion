@@ -11,17 +11,24 @@ scenario's operating cost at those blends. Each scenario is split into B time bl
 its blocks':
     LB_s(x̄) = Σ_b max_k (α_k + β_k·x̄),  over the cuts k of block b of scenario s.
 With B = 1 (meta/n_blocks) that is the plain max over the scenario's cuts.
-This file picks the few cuts that matter for such blends and writes them to one HDF5 file.
+This file distills the cuts into the ones that matter for such blends and writes them to one HDF5
+file. "Distillation" picks how:
+  "cuts"    keep a subset of the cuts, pruned until a gap tolerance holds (step 3a).
+  "planes"  one plane per (scenario, plan): the sum over blocks of each block's best cut at the plan
+            (step 3b). Much smaller with many blocks, and no repair rounds, but the loss between
+            plans is only measured, not held to a tolerance. Use it when nearly every cut is some
+            plan's best one, as at 16 zones, where "cuts" kept 3.95M of 4.54M (3.5 GB).
 
 Flow (export_cut_archive):
   1. collect   pool cuts + final-solve cuts, unscaled and grouped by subproblem (scenario × block)
   2. save      optionally ("Save raw copy"), a temporary raw copy, so a failed export can be rerun
                without the model. It holds every cut, so it is large at scale (about 14 GB at 16 zones).
-  3. prune     one subproblem at a time, on the workers when there are any (map_cut_groups):
+  3a. prune    ("cuts") one subproblem at a time, on the workers when there are any (map_cut_groups):
                  dedupe -> keep cuts active at probe blends -> check held-out blends -> repair.
                The repair rounds dominate: each evaluates every cut of the subproblem at a fresh
                held-out set ("Held-out blends" points), up to "Max repair rounds" times.
-  4. write     the HDF5 file, shrinking the probe set if it is over budget
+  3b. planes   ("planes") distill_planes, on main: one pass over the cuts at the plans
+  4. write     the HDF5 file ("cuts": shrinking the probe set if it is over budget)
   5. validate  reproduce the logged GridFill bounds (pruning per subproblem on the workers),
                check validity and tightness at the plans
 
@@ -38,6 +45,14 @@ column-major, so a Julia n×K matrix reads as K×n in h5py.
   cuts/iteration   K, int16, Benders iteration that generated the cut (0 for a final solve)
   cuts/source      K, int16, 1-based, index into meta/sources: the solve that generated the cut
   cuts/batch       K, int16, GridFill batch that generated the cut (0 for anything before GridFill)
+With "planes" (meta/distillation), the planes are stored as the cuts of a file with one block, so
+the same reader works. Their source and batch are those of the plan they're exact at, and these are added:
+  vars/folded      n, int8, 1 for a capacity with the same value in every plan: its β·x is in
+                   alpha and its slope is 0, so the planes hold only for blends of the plans
+  summary_planes/{ev,cvar}/{alpha,beta}   one plane per plan for the EV or CVaR of operating cost:
+                   floor(x) = max over plans of alpha + beta·x. Slightly looser than the EV or CVaR
+                   of the scenario floors.
+  meta/plane_loss, meta/calibration       see plane_loss and calibrate_planes
   vars/{name,resource,zone,units}   n strings, column order of beta and x
   plans/id         N strings, the Index column of the Summary CSV
   plans/x          N×n, float32 or float64
@@ -136,10 +151,15 @@ function cut_export_config(settings::AbstractDict)
             duplicate_tol = Float64(settings["Duplicate tolerance"]), float32_tol = Float64(settings["Float32 tolerance"]),
             validity_tol = Float64(settings["Validity tolerance"]), sparse_density = Float64(settings["Sparse density threshold"]),
             target_mb = Float64(settings["Target MB"]), hard_cap_mb = Float64(settings["Hard cap MB"]),
-            save_raw = Bool(settings["Save raw copy"]))
+            save_raw = Bool(settings["Save raw copy"]), distillation = cut_distillation(settings["Distillation"]))
 end
 
-#---- 3. Prune ------------------------------------------------------------------------------
+const CUT_DISTILLATIONS = ("cuts", "planes")
+
+cut_distillation(method) = method in CUT_DISTILLATIONS ? String(method) :
+    error("Cut export settings: Distillation is \"$method\"; it must be one of $(join(CUT_DISTILLATIONS, ", ")).")
+
+#---- 3a. Prune ------------------------------------------------------------------------------
 
 # Relative difference, safe near zero
 rel_diff(a, b) = abs(a - b) / max(abs(b), 1.0)
@@ -410,6 +430,171 @@ function map_cut_groups(build, args::Tuple, work, n_groups::Int, payload; parall
     return [r for r in results]
 end
 
+#---- 3b. Planes ----------------------------------------------------------------------------
+
+const PLANE_LOSS_BLENDS = 2000    # held-out blends the plane loss is measured at
+
+# Per-scenario floor at each column of X: S × m. cut_values with the export's reused buffer instead
+# of a new K × m matrix per group.
+function scenario_floors(table::CutTable, X::AbstractMatrix)
+    l = reduce(vcat, [best_cut_at(table.alpha[g], table.beta[g], X)[1]' for g in eachindex(table.alpha)])
+    return sum_over_blocks(l, table.n_blocks)
+end
+
+# One plane per scenario and plan, as a one-block CutTable (group s, cut j is the plane of plan j):
+#     plane_{s,j} = Σ_b (block b's best cut at x_j)
+# A sum of valid cuts is a valid floor everywhere, and at x_j it equals the archive's own floor.
+# Elsewhere it can be lower, because every block has to use its cut from the same plan's point.
+# X: n × N plans. Runs on main: it only evaluates the cuts once at the plans, and sending every cut
+# to the workers would take longer.
+function distill_planes(table::CutTable, X::AbstractMatrix, plan_ids::AbstractVector{String}, plan_batch::AbstractVector{Int})
+    n, N = size(X)
+    S = length(table.alpha) ÷ table.n_blocks
+    alpha, beta = [zeros(N) for _ in 1:S], [zeros(n, N) for _ in 1:S]
+    for g in eachindex(table.alpha)
+        isempty(table.alpha[g]) && error("Cut export: subproblem $g has no cuts, so its scenario has no floor.")
+        s = mod1(g, S)
+        _, best = best_cut_at(table.alpha[g], table.beta[g], X)
+        for (j, k) in enumerate(best)
+            alpha[s][j] += table.alpha[g][k]
+            view(beta[s], :, j) .+= view(table.beta[g], :, k)
+        end
+    end
+    return CutTable(alpha, beta, [collect(1:N) for _ in 1:S], [zeros(Int, N) for _ in 1:S], [collect(plan_batch) for _ in 1:S], 1, collect(plan_ids))
+end
+
+# Moves the capacities that are the same in every plan out of the slopes and into the intercepts.
+# Exact at every blend of the plans. The zero slopes then compress away. Returns which were folded.
+function fold_constant_capacities!(planes::CutTable, X::AbstractMatrix)
+    folded = [all(==(first(row)), row) for row in eachrow(X)]
+    for s in eachindex(planes.alpha)
+        planes.alpha[s] .+= planes.beta[s][folded, :]' * X[folded, 1]
+        planes.beta[s][folded, :] .= 0
+    end
+    return folded
+end
+
+# Planes for the EV and CVaR of operating cost: plan j's scenario planes, weighted by the scenario
+# probabilities or by the CVaR tail weights of plan j's own costs. Both are valid floors: CVaR is the
+# largest weighted cost over all allowed tail weights, so any fixed weights bound it from below.
+# θ: S × N op costs at the plans.
+function summary_planes(planes::CutTable, θ::AbstractMatrix, p::AbstractVector, α::Real)
+    n, N = size(planes.beta[1])
+    tail = reduce(hcat, [cvar_tail_weights(c, p, α) ./ α for c in eachcol(θ)])
+    weighted(W) = begin
+        a, B = zeros(N), zeros(n, N)
+        for s in eachindex(planes.alpha)
+            a .+= W[s, :] .* planes.alpha[s]
+            B .+= planes.beta[s] .* W[s, :]'
+        end
+        (alpha = a, beta = B)
+    end
+    return (ev = weighted(repeat(p ./ sum(p), 1, N)), cvar = weighted(tail))
+end
+
+# Largest value of the planes at each column j of X, leaving out plane skip[j].
+function best_plane_except(alpha::AbstractVector, beta::AbstractMatrix, X::AbstractMatrix, skip::AbstractVector{Int})
+    values = zeros(size(X, 2))
+    foreach_cut_slopes(beta, X) do j, v
+        v[skip[j]] = -Inf
+        values[j] = first_max_cut(alpha, v)[1]
+    end
+    return values
+end
+
+# How far the planes' floor falls below the full archive's, relative to the archive's, at the blends
+# in Y (which weren't used to build the planes): per scenario, and for the EV and CVaR of both the
+# scenario planes and the summary planes.
+function plane_loss(table::CutTable, planes::CutTable, summary, Y::AbstractMatrix, p::AbstractVector, α::Real)
+    pn = p ./ sum(p)
+    full, distilled = scenario_floors(table, Y), scenario_floors(planes, Y)
+    loss(floor, archive) = (x = vec((archive .- floor) ./ max.(abs.(archive), 1.0)); (max = maximum(x), mean = mean(x), q99 = quantile(x, 0.99)))
+    ev, cvar = vec(pn' * full), cvar_columns(full, pn, α)
+    return (scenario = loss(distilled, full),
+            ev = loss(vec(pn' * distilled), ev), cvar = loss(cvar_columns(distilled, pn, α), cvar),
+            ev_summary = loss(best_cut_at(summary.ev.alpha, summary.ev.beta, Y)[1], ev),
+            cvar_summary = loss(best_cut_at(summary.cvar.alpha, summary.cvar.beta, Y)[1], cvar), n_blends = size(Y, 2))
+end
+
+# Least-squares fraction f in truth ≈ lb + f·(ub − lb), and the estimate's absolute error.
+# f = 0 when the bounds meet everywhere.
+function fit_floor_fraction(lb::AbstractVector, ub::AbstractVector, truth::AbstractVector)
+    gap = ub .- lb
+    f = sum(abs2, gap) == 0 ? 0.0 : dot(truth .- lb, gap) / sum(abs2, gap)
+    error_abs = abs.(lb .+ f .* gap .- truth)
+    return (fraction = f, error_median = median(error_abs), error_q90 = quantile(error_abs, 0.9), error_max = maximum(error_abs))
+end
+
+# Where the true op cost sits between the planes' floor and the parents' ceiling, from the solved
+# GridFill samples, each with its own plane left out (it is exact there, so it would hide the gap).
+# plan_x, θ: the plans the planes were built from, in plane order. nothing if no sample can be used.
+function calibrate_planes(planes::CutTable, summary, plan_x::AbstractMatrix, θ::AbstractMatrix, plan_ids::AbstractVector{String},
+                          picks::AbstractVector, p::AbstractVector, α::Real)
+    index_of = Dict(id => j for (j, id) in enumerate(plan_ids))
+    usable = [pk for pk in picks if haskey(index_of, pk.name) && all(haskey(index_of, q) for q in pk.parent_names)]
+    isempty(usable) && return nothing
+    own = [index_of[pk.name] for pk in usable]
+    X, truth, pn = plan_x[:, own], θ[:, own], p ./ sum(p)
+    ceiling = reduce(hcat, [θ[:, [index_of[q] for q in pk.parent_names]] * pk.weights for pk in usable])
+    floors = min.(reduce(vcat, [best_plane_except(planes.alpha[s], planes.beta[s], X, own)' for s in eachindex(planes.alpha)]), ceiling)
+    ev(costs) = vec(pn' * costs)
+    cvar(costs) = cvar_columns(costs, pn, α)
+    from_summary(plane, ub) = min.(best_plane_except(plane.alpha, plane.beta, X, own), ub)
+    return (n_samples = length(usable),
+            ev = fit_floor_fraction(ev(floors), ev(ceiling), ev(truth)), cvar = fit_floor_fraction(cvar(floors), cvar(ceiling), cvar(truth)),
+            ev_summary = fit_floor_fraction(from_summary(summary.ev, ev(ceiling)), ev(ceiling), ev(truth)),
+            cvar_summary = fit_floor_fraction(from_summary(summary.cvar, cvar(ceiling)), cvar(ceiling), cvar(truth)))
+end
+
+# Writes a (possibly nested) NamedTuple of numbers as HDF5 groups and scalars.
+function write_named_tuple(group, name::AbstractString, values::NamedTuple)
+    target = HDF5.create_group(group, name)
+    for (key, value) in pairs(values)
+        value isa NamedTuple ? write_named_tuple(target, string(key), value) : (target[string(key)] = value)
+    end
+end
+
+# Distills the cuts into planes and writes them to output_path. Returns the rows describing the
+# result, like write_within_budget. There is nothing to shrink: over the hard cap it errors.
+function write_planes(output_path::AbstractString, input::CutExportInput, cfg)
+    usable = findall(input.plan_ok)
+    isempty(usable) && error("Cut export: every plan has failed subproblems.")
+    X, θ, ids = input.plan_x[:, usable], input.plan_θ[:, usable], input.plan_ids[usable]
+    α = input.cvar_alpha
+    started = time()
+    planes = distill_planes(input.cuts, X, ids, input.plan_batch[usable])
+    folded = fold_constant_capacities!(planes, X)
+    summary = summary_planes(planes, θ, input.p, α)
+    log_memory_status("cut export: after building planes")
+    held_out = build_held_out_blends(X, merge(cfg, (held_out = min(cfg.held_out, PLANE_LOSS_BLENDS),)), Xoshiro(input.seed + 1))
+    loss = plane_loss(input.cuts, planes, summary, held_out, input.p, α)
+    calibration = calibrate_planes(planes, summary, X, θ, ids, input.picks, input.p, α)
+    distill_seconds = time() - started
+
+    kept = [collect(eachindex(a)) for a in planes.alpha]
+    float_types = choose_checked_float_types(planes, kept, X, cfg)
+    write_cut_h5(output_path, input, planes, kept, float_types, cfg) do f
+        f["vars/folded"] = Int8.(folded)
+        for (name, plane) in pairs(summary)
+            group = HDF5.create_group(f, "summary_planes/$name")
+            write_compressed(group, "alpha", plane.alpha)
+            write_compressed(group, "beta", Matrix{float_types.beta}(plane.beta))
+        end
+        write_named_tuple(f["meta"], "plane_loss", loss)
+        calibration === nothing || write_named_tuple(f["meta"], "calibration", calibration)
+    end
+    mb = filesize(output_path) / 1e6
+    mb > cfg.hard_cap_mb && error("Cut export: the planes take $(round(mb; digits = 2)) MB, over the $(cfg.hard_cap_mb) MB hard cap. No file written.")
+    mb > cfg.target_mb && @warn("Cut export: the planes take $(round(mb; digits = 2)) MB, over the $(cfg.target_mb) MB target but under the hard cap.")
+    rows = [@sprintf("planes: %d from %d cuts, %.2f MB, %d of %d capacities constant; floor lost vs the full archive at %d blends: scenario max %.2e, mean %.2e; EV mean %.2e; CVaR mean %.2e; built in %.1f s",
+                     sum(length, kept), n_table_cuts(input.cuts), mb, count(folded), length(folded), loss.n_blends, loss.scenario.max, loss.scenario.mean, loss.ev.mean, loss.cvar.mean, distill_seconds)]
+    calibration === nothing || push!(rows, @sprintf("planes: true cost sits at floor + f·(ceiling − floor), from %d GridFill samples: EV f = %.3f (error median \$%.3g, 90%% \$%.3g), CVaR f = %.3f (error median \$%.3g, 90%% \$%.3g)",
+                                                     calibration.n_samples, calibration.ev.fraction, calibration.ev.error_median, calibration.ev.error_q90,
+                                                     calibration.cvar.fraction, calibration.cvar.error_median, calibration.cvar.error_q90))
+    foreach(row -> @info("Cut export " * row), rows)
+    return rows
+end
+
 #---- 4. Write ------------------------------------------------------------------------------
 
 # Largest relative change in LB_s at any plan if β and/or x are stored as Float32. The dashboard
@@ -439,6 +624,15 @@ function choose_float_types(table::CutTable, kept, X::AbstractMatrix, tol::Real)
     return (beta = Float64, x = Float64, changes = changes)
 end
 
+# choose_float_types, warning about each storage that was too imprecise
+function choose_checked_float_types(table::CutTable, kept, X::AbstractMatrix, cfg)
+    float_types = choose_float_types(table, kept, X, cfg.float32_tol)
+    for (combo, change) in sort!(collect(float_types.changes))
+        change > cfg.float32_tol && @warn(@sprintf("Cut export: storing %s changes LB by up to %.2e at the plans, over the %.1e tolerance; using more precision.", combo, change, cfg.float32_tol))
+    end
+    return float_types
+end
+
 # Numeric array with gzip and the shuffle filter. Chunks are whole columns (cuts or plans).
 function write_compressed(group, name::AbstractString, data::AbstractArray)
     if isempty(data)
@@ -449,9 +643,9 @@ function write_compressed(group, name::AbstractString, data::AbstractArray)
     HDF5.write_dataset(group, name, data; chunk = chunk, shuffle = true, deflate = 6)
 end
 
-# Writes the kept cuts of every subproblem. Everything the budget loop can vary is an argument.
-function write_cut_h5(path::AbstractString, input::CutExportInput, kept, float_types, cfg, step, coverage)
-    table = input.cuts
+# Writes the kept cuts of `table` (the run's cuts, or the planes distilled from them), then whatever
+# write_details(f) adds for the distillation that made them.
+function write_cut_h5(write_details, path::AbstractString, input::CutExportInput, table::CutTable, kept, float_types, cfg)
     n = size(input.plan_x, 1)
     S = length(input.p)
     K = sum(length, kept)
@@ -502,7 +696,8 @@ function write_cut_h5(path::AbstractString, input::CutExportInput, kept, float_t
         meta["lower_bound"] = "LB_s(x) = sum over blocks b of max over the cuts of (scenario s, block b) of alpha + beta . x"
         meta["scenario_probability"] = input.p
         meta["scenario_label"] = input.scenario_label
-        meta["sources"] = input.sources
+        meta["distillation"] = cfg.distillation
+        meta["sources"] = table.sources
         meta["cvar_alpha"] = input.cvar_alpha
         meta["alpha_units"] = "\$"
         meta["beta_units"] = "\$/MW"
@@ -511,30 +706,35 @@ function write_cut_h5(path::AbstractString, input::CutExportInput, kept, float_t
         meta["feasibility_cuts"] = "none: subproblems have complete recourse"
         meta["skipped_pool_rows"] = input.skipped_rows
         meta["failed_plans"] = input.plan_ids[.!input.plan_ok]
-        # Per (scenario, block), scenario fastest: entry s + (b-1)·n_scenarios
-        meta["raw_cuts_per_subproblem"] = length.(table.alpha)
+        # Per (scenario, block), scenario fastest: entry s + (b-1)·n_scenarios. Planes have one block,
+        # so their pruned counts are per scenario.
+        meta["raw_cuts_per_subproblem"] = length.(input.cuts.alpha)
         meta["pruned_cuts_per_subproblem"] = length.(kept)
-        meta["raw_cuts_total"] = n_table_cuts(table)
+        meta["raw_cuts_total"] = n_table_cuts(input.cuts)
         meta["pruned_cuts_total"] = K
         meta["beta_format"] = use_csr ? "csr" : "dense"
         meta["beta_density"] = density
         meta["beta_type"], meta["x_type"] = string(float_types.beta), string(float_types.x)
-
-        pruning = HDF5.create_group(meta, "pruning")
-        pruning["near_active_tol"] = step.near_active_tol
-        pruning["gap_tol"] = step.gap_tol
-        pruning["probe_density"] = step.density
-        pruning["duplicate_tol"] = cfg.duplicate_tol
-        pruning["three_parent_blends"], pruning["two_parent_blends"], pruning["sparse_blends"] = cfg.three_parent, cfg.two_parent, cfg.sparse
-        pruning["max_sparse_parents"], pruning["held_out_blends"], pruning["max_repair_rounds"] = cfg.max_sparse_parents, cfg.held_out, cfg.max_repair_rounds
-        pruning["clean_rounds_required"] = cfg.clean_rounds
-
-        gap = HDF5.create_group(meta, "coverage_gap")
-        gap["max"], gap["mean"], gap["q99"] = coverage.max_gap, coverage.mean_gap, coverage.q99_gap
-        gap["share_over_tol"], gap["max_repair_rounds_used"], gap["n_points"] = coverage.share_over_tol, coverage.max_rounds_used, coverage.n_points
-        gap["mean_repair_rounds_used"] = coverage.mean_rounds_used
+        write_details(f)
     end
     return path
+end
+
+# The pruning settings and the coverage they reached, for a file of pruned cuts
+function write_pruning_meta(meta, cfg, step, coverage)
+    pruning = HDF5.create_group(meta, "pruning")
+    pruning["near_active_tol"] = step.near_active_tol
+    pruning["gap_tol"] = step.gap_tol
+    pruning["probe_density"] = step.density
+    pruning["duplicate_tol"] = cfg.duplicate_tol
+    pruning["three_parent_blends"], pruning["two_parent_blends"], pruning["sparse_blends"] = cfg.three_parent, cfg.two_parent, cfg.sparse
+    pruning["max_sparse_parents"], pruning["held_out_blends"], pruning["max_repair_rounds"] = cfg.max_sparse_parents, cfg.held_out, cfg.max_repair_rounds
+    pruning["clean_rounds_required"] = cfg.clean_rounds
+
+    gap = HDF5.create_group(meta, "coverage_gap")
+    gap["max"], gap["mean"], gap["q99"] = coverage.max_gap, coverage.mean_gap, coverage.q99_gap
+    gap["share_over_tol"], gap["max_repair_rounds_used"], gap["n_points"] = coverage.share_over_tol, coverage.max_rounds_used, coverage.n_points
+    gap["mean_repair_rounds_used"] = coverage.mean_rounds_used
 end
 
 # The cuts in a written file, as a CutTable, plus the plans. Used to validate what was really written.
@@ -664,6 +864,7 @@ function validate_export(path::AbstractString, input::CutExportInput, cfg; prune
     lines = String[]
     say(text) = push!(lines, text)
     say("Cut archive report: $(input.run_id)")
+    say("Distillation: $(cfg.distillation)")
     say(@sprintf("Cuts: %d raw -> %d pruned, %d scenarios × %d blocks, %d variables, %d plans", n_table_cuts(input.cuts), n_table_cuts(written.cuts), length(input.p), input.cuts.n_blocks, size(input.plan_x, 1), length(input.plan_ids)))
     say("Feasibility cuts: none (complete recourse). Pool rows with no alpha term, skipped: $(input.skipped_rows).")
     !all(input.plan_ok) && say("Plans with failed subproblems, no checks and no cuts: $(join(input.plan_ids[.!input.plan_ok], ", "))")
@@ -676,11 +877,14 @@ function validate_export(path::AbstractString, input::CutExportInput, cfg; prune
         logged_ev, logged_cvar = [pk.lb_ev for pk in input.picks], [pk.lb_cvar for pk in input.picks]
         replay = replay_logged_bounds(input; prune_blends = prune_blends, parallel = parallel)
         replay_diff = (ev = max_mean_rel(replay.lb_ev, logged_ev), cvar = max_mean_rel(replay.lb_cvar, logged_cvar))
-        full, pruned = pick_floors(input.cuts, input), pick_floors(written.cuts, input)
+        full = pick_floors(input.cuts, input)
         say(@sprintf("1. Logged bounds at %d GridFill picks, relative difference (max, mean):", length(input.picks)))
         say(@sprintf("   replay of the sampler vs logged:  EV %.2e, %.2e   CVaR %.2e, %.2e   (should be ~0)", replay_diff.ev..., replay_diff.cvar...))
         say(@sprintf("   full archive at that batch vs logged:  EV %.2e, %.2e   CVaR %.2e, %.2e   (>= logged: the sampler used a pruned subset and a clamp)", max_mean_rel(full.ev, logged_ev)..., max_mean_rel(full.cvar, logged_cvar)...))
-        say(@sprintf("   pruned file at that batch vs full archive:  EV %.2e, %.2e   CVaR %.2e, %.2e   (overstates the loss: pruning targets the final archive, not this earlier state)", max_mean_rel(pruned.ev, full.ev)..., max_mean_rel(pruned.cvar, full.cvar)...))
+        if cfg.distillation == "cuts"     # a plane can combine cuts from any batch, so planes have no earlier state
+            pruned = pick_floors(written.cuts, input)
+            say(@sprintf("   pruned file at that batch vs full archive:  EV %.2e, %.2e   CVaR %.2e, %.2e   (overstates the loss: pruning targets the final archive, not this earlier state)", max_mean_rel(pruned.ev, full.ev)..., max_mean_rel(pruned.cvar, full.cvar)...))
+        end
     end
 
     # 2 and 3. Validity and tightness at the plans, from the plans' own subproblem solves
@@ -744,11 +948,8 @@ function write_within_budget(output_path::AbstractString, input::CutExportInput,
         started = time()
         kept, coverage = prune_all_groups(input.cuts, X, cfg, step, input.seed, xscale; parallel = parallel)
         prune_seconds = time() - started
-        float_types = choose_float_types(input.cuts, kept, X, cfg.float32_tol)
-        for (combo, change) in sort!(collect(float_types.changes))
-            change > cfg.float32_tol && @warn(@sprintf("Cut export: storing %s changes LB by up to %.2e at the plans, over the %.1e tolerance; using more precision.", combo, change, cfg.float32_tol))
-        end
-        write_cut_h5(candidate, input, kept, float_types, cfg, step, coverage)
+        float_types = choose_checked_float_types(input.cuts, kept, X, cfg)
+        write_cut_h5(f -> write_pruning_meta(f["meta"], cfg, step, coverage), candidate, input, input.cuts, kept, float_types, cfg)
         mb = filesize(candidate) / 1e6
         push!(rows, format_budget_row(step, sum(length, kept), mb, coverage, prune_seconds))
         @info("Cut export budget step: " * rows[end])
@@ -792,7 +993,7 @@ function export_cut_archive(input::CutExportInput, folder::AbstractString, setti
     # .tmp candidate; both are removed so the only file a failed export leaves is the raw copy.
     local tradeoff, report, prune_seconds, validate_seconds
     try
-        prune_seconds = @elapsed tradeoff = write_within_budget(output_path, input, cfg; parallel = parallel)
+        prune_seconds = @elapsed tradeoff = cfg.distillation == "planes" ? write_planes(output_path, input, cfg) : write_within_budget(output_path, input, cfg; parallel = parallel)
         log_memory_status("cut export: before validation")
         validate_seconds = @elapsed report = validate_export(output_path, input, cfg; prune_blends = prune_blends, parallel = parallel)
         HDF5.h5open(output_path, "r+") do f
@@ -804,9 +1005,9 @@ function export_cut_archive(input::CutExportInput, folder::AbstractString, setti
         rm(output_path * ".tmp"; force = true)
         rethrow()
     end
-    @info(@sprintf("Cut export: pruning and writing %.1f s, validation %.1f s", prune_seconds, validate_seconds))
+    @info(@sprintf("Cut export: distilling and writing %.1f s, validation %.1f s", prune_seconds, validate_seconds))
     println(join(report.lines, "\n"))
-    println("Size vs gap at each budget step:\n" * join(tradeoff, "\n"))
+    println("Size vs gap:\n" * join(tradeoff, "\n"))
     rm(raw_path; force = true)
     return (path = output_path, tradeoff = tradeoff, report = report)
 end
