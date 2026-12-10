@@ -130,7 +130,7 @@ Outcome export settings: # results by plan, scenario and zone, see src/results/W
   Generation by scenario: false # also keep each generator's annual MWh in every scenario, not just its expected value (~400 MB before compression at 16 zones)
 
 Cut export settings: # pruned cut archive for the Grid Options Explorer, see src/results/Export_cuts.jl
-  Export cuts: false # true: write Summary/cut_archive_<Summary name>.h5 at the end of the run
+  Export cuts: true # true: write Summary/cut_archive_<Summary name>.h5 at the end of the run
   Distillation: "planes" # "planes": one plane per scenario and plan, the sum of each block's best cut there (small and fast; the loss between plans is measured and reported, not bounded).
                          # "cuts": prune the cuts until the gap tolerance holds. The blend, repair, gap, near-active and duplicate settings below are for "cuts"
                          # ("Held-out blends" and the parent counts also set where the planes' loss is measured).
