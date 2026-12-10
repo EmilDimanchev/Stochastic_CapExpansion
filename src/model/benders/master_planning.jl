@@ -741,6 +741,12 @@ function add_budget_constraint_bendersMP(model::Model, budget::Float64, budget_t
         push!(budget_added, :c_budget_cvar)
         existing_budgets[budget_type] = budget
         constraint_dict[budget_type] = new_budget
+    elseif budget_type == "System_CVaR"
+        haskey(model, :cvar_term) || error("Cannot run System_CVaR budget constraint without risk terms. Please initialize risk terms first.")
+        new_budget = @constraint(model, c_budget_inv_cvar, model[:inv_cost] + model[:cvar_term] <= budget)
+        push!(budget_added, :c_budget_inv_cvar)
+        existing_budgets[budget_type] = budget
+        constraint_dict[budget_type] = new_budget
     elseif budget_type == "System_Expected"
         new_budget = @constraint(model, c_budget_sys_exp, model[:exp_sys_cost] <= budget)
         push!(budget_added, :c_budget_sys_exp)
@@ -770,7 +776,7 @@ function add_budget_constraint_bendersMP(model::Model, budget::Float64, budget_t
         existing_budgets[budget_type] = tranformed_dict
         constraint_dict[budget_type] = new_budget
     else
-        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed','System_Expected', or 'System_CVaR'.")
+        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'.")
     end
 
     log_detail("Added budget constraint: $(model[budget_added[1]])")
@@ -781,15 +787,15 @@ function update_budget_constraint_bendersMP!(model::Model, new_budget::Float64, 
     if budget_type == "Transformed"
         set_normalized_rhs(model[:c_budget_transformed], new_budget)
         existing_budgets["Transformed"]["budget"] = new_budget
-    elseif budget_type in ("Investment", "Expected", "CVaR", "System_Expected")
-        con_sym = Dict("Investment" => :c_budget_inv, "Expected" => :c_budget_exp, "CVaR" => :c_budget_cvar, "System_Expected" => :c_budget_sys_exp)[budget_type]
+    elseif budget_type in ("Investment", "Expected", "CVaR", "System_CVaR", "System_Expected")
+        con_sym = Dict("Investment" => :c_budget_inv, "Expected" => :c_budget_exp, "CVaR" => :c_budget_cvar, "System_CVaR" => :c_budget_inv_cvar, "System_Expected" => :c_budget_sys_exp)[budget_type]
         set_normalized_rhs(model[con_sym], new_budget)
         existing_budgets[budget_type] = new_budget
     elseif budget_type == "System_Weighted_CVaR"
         set_normalized_rhs(model[:c_budget_sys_cvar], new_budget)
         existing_budgets[budget_type] = new_budget
     else
-        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed','System_Expected', or 'System_CVaR'.")
+        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'.")
     end
     log_detail("Updated budget constraint ($budget_type) RHS to: $new_budget")
     return existing_budgets

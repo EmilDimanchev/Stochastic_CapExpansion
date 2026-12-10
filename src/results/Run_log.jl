@@ -125,7 +125,7 @@ end
 Line builders (pure functions, so they can be tested without a run)
 ==========================================================================================#
 
-const BUDGET_ABBREVIATIONS = Dict("Transformed" => "T", "System_Expected" => "SysEV", "Expected" => "EV", "CVaR" => "CVaR",
+const BUDGET_ABBREVIATIONS = Dict("Transformed" => "T", "System_Expected" => "SysEV", "Expected" => "EV", "CVaR" => "CVaR", "System_CVaR" => "SysCVaR",
                                   "System_Weighted_CVaR" => "SysWCVaR", "Investment" => "Inv")
 budget_abbreviation(budget_type::AbstractString) = get(BUDGET_ABBREVIATIONS, budget_type, budget_type)
 

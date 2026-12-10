@@ -159,7 +159,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
             push!(results_syscost, df_syscost)
             push!(results_emissions, df_emissions)
         end
-        extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling, "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
+        extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling, "System CVaR" => (output["CVaR"] + output["MP"]["Inv_cost"])/scaling, "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
 
         log_detail("Risk weight $risk solution has investment cost of $(output["MP"]["Inv_cost"])")
         log_detail("Expected value system cost of " * "Risk weight $risk" * " solution: $(output["Expected Value"] + output["MP"]["Inv_cost"])")
@@ -262,7 +262,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
 
                                 try
                                     archive_before = pool_size()
-                                    cap_output = mga_benders(inputs, settings, MP, SPs, budgets, cap_run_name; Eval_SPs = Eval_SPs, mapping = mapping, cut_pool = cut_pool, solve_type = key == "CVaR" ? "CVaR cap" : "EV cap", mga_vector = iteration)
+                                    cap_output = mga_benders(inputs, settings, MP, SPs, budgets, cap_run_name; Eval_SPs = Eval_SPs, mapping = mapping, cut_pool = cut_pool, solve_type = key == "System_CVaR" ? "CVaR cap" : "EV cap", mga_vector = iteration)
                                     log_run!(cap_run_name, cap_output, archive_before)
                                     log_solve!("$mga_tag $(budget_abbreviation(key)) cap $cap_level/$(length(caps))", cap_run_name, cap_output; budgets = budgets)
                                     log_result_memory!(cap_run_name*" output", cap_output)

@@ -88,7 +88,7 @@ Budget settings: # budget constraint used during capacity exploration, and its t
   Tighten step size: 0.1
   Floor offset: 0.01 # tightest budget = min transformed anchor cost + this
 
-Cap settings: # extra caps on one metric (System Expected / CVaR) at selected tightening levels
+Cap settings: # extra caps on one metric (System Expected = Inv+EV / System CVaR = Inv+CVaR) at selected tightening levels
   Cap wings: true # only active when tightening a Transformed budget
   Number of caps: 2 # max caps per wing per level
   Cap levels: [1] # tightening levels at which caps are run

@@ -109,11 +109,12 @@ end
 # Main function.
 #
 # Inputs
-# - extreme_values: Dict(risk_weight => Dict("System Expected" => …, "CVaR" => …)) for ALL
-#   risk-weight solves. Intermediate weights are required to locate the lens ends and the
+# - extreme_values: Dict(risk_weight => Dict("System Expected" => …, "CVaR" => …, "System CVaR" => …))
+#   for ALL risk-weight solves. "CVaR" is operating cost only and enters the transformed budget;
+#   "System CVaR" = Inv + CVaR and is what the CVaR wing caps. Intermediate weights are required to locate the lens ends and the
 #   tangency point. The key convention does not matter: the EV-optimal solve is the one with
 #   the lowest System Expected.
-# - budgets: transformed budget levels, in the same units as k_ev*SystemExpected + k_cvar*CVaR.
+# - budgets: transformed budget levels, in the same units as k_ev*SystemExpected + k_cvar*CVaR (operating CVaR).
 # - k_ev, k_cvar: weights of the transformed budget.
 # - n_max: maximum number of caps per wing per level.
 # - min_gap_frac: minimum spacing between adjacent caps, as a fraction of that metric's span
@@ -121,37 +122,39 @@ end
 # - edge_pullback: moves each central edge from the tangency toward its anchor, as a fraction
 #   of that metric's span. 0.0 = edges exactly at the tangency.
 #
-# Returns Dict(B => Dict("System_Expected" => caps, "CVaR" => caps)). Iterate over `budgets`
+# Returns Dict(B => Dict("System_Expected" => caps, "System_CVaR" => caps)). Iterate over `budgets`
 # (not over the Dict) to keep level order.
 #
 # Feasibility: every polyline point is a convex combination of solved portfolios, so by
-# convexity of the operational problem some feasible portfolio is at least as good on both
-# metrics. Each capped region {T ≤ B, cap} therefore contains a feasible point.
+# convexity of the operational problem (investment is linear) that blend is at least as good on
+# all three metrics. Each capped region {T ≤ B, cap} therefore contains a feasible point.
 #-------------------------------------------------------------------------------------------
 function compute_budget_schedule_wings(extreme_values::Dict, budgets::AbstractVector;
                                        k_ev::Real, k_cvar::Real,
                                        n_max::Int = 3, min_gap_frac::Real = 0.03,
                                        edge_pullback::Real = 0.05)
 
-    # --- Block 1: collect the risk-weight solves as (System Expected, CVaR) pairs and sort
+    # --- Block 1: collect the risk-weight solves as (System Expected, CVaR, System CVaR) and sort
     #     them by System Expected, so the polyline runs EV-optimal -> CVaR-optimal.
-    pts = Tuple{Float64,Float64}[]
+    pts = Tuple{Float64,Float64,Float64}[]
     for v in values(extreme_values)
-        push!(pts, (Float64(v["System Expected"]), Float64(v["CVaR"])))
+        push!(pts, (Float64(v["System Expected"]), Float64(v["CVaR"]), Float64(v["System CVaR"])))
     end
     pts = sort(pts; by = first)
     if length(pts) < 3
         error("need intermediate risk-weight solves to locate lens ends and the tangency point")
     end
     ev = [first(p) for p in pts]   # System Expected at each vertex (increasing)
-    cv = [last(p) for p in pts]    # CVaR at each vertex (decreasing along a proper frontier)
+    cv = [p[2] for p in pts]       # operating CVaR at each vertex (decreasing along a proper frontier)
+    sys_cv = [p[3] for p in pts]   # Inv + CVaR at each vertex: the CVaR wing's capped metric
     n_pts = length(pts)
 
     # --- Block 2: spans of each metric between the two extreme solves. These normalize the
     #     axes for arc length and set the minimum cap spacing.
     ev_span = ev[end] - ev[1]
     cv_span = cv[1] - cv[end]
-    if !(ev_span > 0 && cv_span > 0)
+    sys_cv_span = sys_cv[1] - sys_cv[end]
+    if !(ev_span > 0 && cv_span > 0 && sys_cv_span > 0)
         error("extreme solves must trade off EV against CVaR")
     end
 
@@ -170,7 +173,7 @@ function compute_budget_schedule_wings(extreme_values::Dict, budgets::AbstractVe
     #     pulled back toward each anchor. These are the same for every budget level.
     i_tan = argmin(Tv)
     ev_central_edge = ev[i_tan] - edge_pullback * ev_span   # EV-wing caps stop here
-    cv_central_edge = cv[i_tan] - edge_pullback * cv_span   # CVaR-wing caps stop here
+    sys_cv_central_edge = sys_cv[i_tan] - edge_pullback * sys_cv_span   # CVaR-wing caps stop here
 
     # --- Block 6: for each budget level, find both lens ends and place the wing caps.
     order_from_ev   = collect(1:n_pts)       # walk inward from the EV-optimal anchor
@@ -190,16 +193,16 @@ function compute_budget_schedule_wings(extreme_values::Dict, budgets::AbstractVe
             end
         end
 
-        # CVaR wing: caps on CVaR, only if the lens end lies outside the central edge
-        caps_cv = Float64[]
+        # CVaR wing: caps on Inv + CVaR, only if the lens end lies outside the central edge
+        caps_sys_cv = Float64[]
         if !isnothing(s_cv)
-            cv_end = linear_interp(arc, cv, s_cv)
-            if cv_end < cv_central_edge
-                caps_cv = wing_caps(cv_end, cv_central_edge, cv_span, n_max, min_gap_frac)
+            sys_cv_end = linear_interp(arc, sys_cv, s_cv)
+            if sys_cv_end < sys_cv_central_edge
+                caps_sys_cv = wing_caps(sys_cv_end, sys_cv_central_edge, sys_cv_span, n_max, min_gap_frac)
             end
         end
 
-        schedule[Float64(B)] = Dict("System_Expected" => caps_ev, "CVaR" => caps_cv)
+        schedule[Float64(B)] = Dict("System_Expected" => caps_ev, "System_CVaR" => caps_sys_cv)
     end
     return schedule
 end
