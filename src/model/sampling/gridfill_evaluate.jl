@@ -65,7 +65,8 @@ end
 
 # One batch through run_subproblems_batch (each worker loops over the batch for its own
 # scenarios). Rows go through make_results_mapping_dfs, so Summary columns match the MGA rows.
-function evaluate_gridfill_batch(picks::Vector{GridFillPick}, SPs, inputs::Dict, settings::Dict, g::Real)
+# outcomes: the run's OutcomeWriter (src/results/Write_outcomes.jl), or nothing.
+function evaluate_gridfill_batch(picks::Vector{GridFillPick}, SPs, inputs::Dict, settings::Dict, g::Real; outcomes = nothing)
     R = length(inputs["Resources"])
     p = scenario_probabilities(inputs)
     α = settings["Value-at-Risk percent"]
@@ -78,6 +79,7 @@ function evaluate_gridfill_batch(picks::Vector{GridFillPick}, SPs, inputs::Dict,
         ev, cvar = solve_ev(fs), solve_cvar(fs, α)
         df_cap, df_syscost, df_emissions = make_results_mapping_dfs(pk.x[1:R], pk.x[R+1:end], sp, inv, inv_by_zone, cvar, ev, inputs, settings)
         add_gridfill_columns!(df_syscost, pk, g)
+        record_outcomes!(outcomes, pk.name, pk.x, sp)
         push!(rows_cap, df_cap); push!(rows_syscost, df_syscost); push!(rows_emissions, df_emissions)
         push!(solved, fs)
     end

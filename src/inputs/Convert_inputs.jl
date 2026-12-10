@@ -56,6 +56,10 @@ default_gas_distribution() = Dict{String,Any}("Distribution" => "LogNormal", "Me
 # Settings the new format replaces
 const RETIRED_SETTINGS = ("Demand uncertainty", "Gas price uncertainty", "Weather uncertainty", "Price cap")
 
+# Output settings the old format didn't have
+const OUTCOME_SETTINGS_DEFAULTS = Dict{String,Any}("Per-scenario Summary columns" => false,
+    "Outcome export settings" => Dict{String,Any}("Export outcomes" => true, "Generation by scenario" => false))
+
 _read_old(folder, file) = CSV.read(joinpath(folder, file), DataFrame, header = true, stringtype = String)
 
 # Numbers of the Demand_N.csv / Resources_availability_N.csv files in `folder`, after checking the
@@ -271,6 +275,12 @@ function _write_settings(old_folder, new_folder, block)
         println(io, "\n# Scenarios: Count points evenly spaced from Low to High, weighted by the Distribution")
         println(io, "# (Uniform, Triangular, Normal or LogNormal). Demand values are fractions of each zone's reference peak; Gas values are \$/MMBtu.")
         YAML.write(io, block)
+        old_settings = YAML.load_file(old_path)
+        missing_outcomes = filter(p -> !haskey(old_settings, p.first), OUTCOME_SETTINGS_DEFAULTS)
+        if !isempty(missing_outcomes)
+            println(io, "\n# Results by plan, scenario and zone (src/results/Write_outcomes.jl)")
+            YAML.write(io, missing_outcomes)
+        end
     end
 end
 

@@ -193,6 +193,9 @@ function load_input_data(inputs_path, settings)
                       for (t, z) in zip(resource_technology, resource_zone)]
     stor_investment = [annual_investment_cost(storage_input.Capex_per_kW[o], storage_input.Fixed_OM_per_kW_yr[o], storage_input.Life_years[o], discount_rate) for o in 1:O]
     inputs["Investment costs"] = vcat(gen_investment, stor_investment)
+    # The fixed O&M part of those, for reporting
+    inputs["Fixed O&M costs"] = vcat([1000 * technologies[t, "Cost_multiplier_z$z"] * technologies.Fixed_OM_per_kW_yr[t] for (t, z) in zip(resource_technology, resource_zone)],
+                                     1000 .* Float64.(storage_input.Fixed_OM_per_kW_yr))
 
     # ~~~
     # CRM: outages are already in availability, so thermal derates are 1.0

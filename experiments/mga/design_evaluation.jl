@@ -85,20 +85,29 @@ end
 
 read_design_csv(path::String, inputs::Dict; kwargs...) = read_design_csv(CSV.read(path, DataFrame), inputs; kwargs...)
 
-# Evaluates the designs (all, or the row numbers in `rows`) in batches of batch_size, writing
-# results_folder/Summary_<summary_name>.csv after every batch as a checkpoint.
+# Evaluates the designs (all, or the row numbers in `rows`), writing
+# results_folder/Summary_<summary_name>.csv and outcomes_<summary_name>.h5.
 function evaluate_design_csv(SPs, inputs::Dict, settings::Dict, design_file::String, results_folder::String;
                              batch_size::Int = 25, unit_scale::Real = 1000.0, rows = nothing,
                              summary_name::String = splitext(basename(design_file))[1])
     labels, X, meta = read_design_csv(design_file, inputs; unit_scale = unit_scale)
     idx = rows === nothing ? collect(eachindex(X)) : collect(rows)
+    return evaluate_portfolios(SPs, inputs, settings, labels[idx], X[idx], meta[idx, :], results_folder, summary_name; batch_size = batch_size, ok_column = :Design_Solve_OK)
+end
+
+# Solves every portfolio's subproblems in batches of batch_size. `X` is in MW, resources then lines;
+# `meta` has one row per portfolio, appended to its Summary row. The Summary is rewritten after every
+# batch as a checkpoint; the outcome file (src/results/Write_outcomes.jl) is merged at the end.
+function evaluate_portfolios(SPs, inputs::Dict, settings::Dict, labels::AbstractVector, X::AbstractVector, meta::DataFrame,
+                             results_folder::String, summary_name::String; batch_size::Int = 25, ok_column::Symbol = :Solve_OK)
     R = length(inputs["Resources"])
     p = scenario_probabilities(inputs)
     α = settings["Value-at-Risk percent"]
+    outcomes = outcome_writer(inputs, settings, results_folder, summary_name)
     rows_cap, rows_syscost, rows_emissions = DataFrame[], DataFrame[], DataFrame[]
     done = String[]
-    n_batches = cld(length(idx), batch_size)
-    for (b, batch) in enumerate(Iterators.partition(idx, batch_size))
+    n_batches = cld(length(X), batch_size)
+    for (b, batch) in enumerate(Iterators.partition(eachindex(X), batch_size))
         t = @elapsed sps = run_subproblems_batch(SPs, inputs, settings, [X[i][1:R] for i in batch], [X[i][R+1:end] for i in batch]; minimal_payload = false)
         for (i, sp) in zip(batch, sps)
             inv, inv_by_zone = investment_cost(X[i], inputs)
@@ -106,12 +115,51 @@ function evaluate_design_csv(SPs, inputs::Dict, settings::Dict, design_file::Str
             ev, cvar = solve_ev(fs), solve_cvar(fs, α)
             df_cap, df_syscost, df_emissions = make_results_mapping_dfs(X[i][1:R], X[i][R+1:end], sp, inv, inv_by_zone, cvar, ev, inputs, settings)
             df_syscost = hcat(df_syscost, meta[i:i, :])
-            df_syscost[!, :Design_Solve_OK] = [fs.ok]
+            df_syscost[!, ok_column] = [fs.ok]
+            record_outcomes!(outcomes, labels[i], X[i], sp)
             push!(rows_cap, df_cap); push!(rows_syscost, df_syscost); push!(rows_emissions, df_emissions)
             push!(done, labels[i])
         end
+        flush_outcomes!(outcomes)
         write_exploration_results!(rows_cap, rows_syscost, rows_emissions, results_folder, done, summary_name; mapping = true)
-        @info("Design batch $(b)/$(n_batches): $(length(batch)) designs in $(round(t; digits = 1)) s ($(length(done))/$(length(idx)) done).")
+        @info("Portfolio batch $(b)/$(n_batches): $(length(batch)) portfolios in $(round(t; digits = 1)) s ($(length(done))/$(length(X)) done).")
     end
+    finish_outcomes!(outcomes)
+    return done
+end
+
+#==========================================================================================
+
+Re-evaluating the plans of a finished run, from its Summary CSV
+
+For a run that predates the outcome file, or used the old price average: solves each plan's
+subproblems again at its saved capacities. No Benders. The inputs and settings must be the run's own.
+
+==========================================================================================#
+
+# (labels, X, meta): the Index column, capacities in MW, and the GridFill lineage columns the
+# dashboard uses, one row per plan. meta also keeps the saved op costs, as Saved_<column>.
+function read_summary_plans(path::String, inputs::Dict)
+    df = CSV.read(path, DataFrame)
+    columns = capacity_variable_names(inputs)
+    absent = setdiff(vcat("Index", columns), names(df))
+    isempty(absent) || error("$path has no column(s) $(absent); is it a Summary of this input folder?")
+    labels = string.(df.Index)
+    allunique(labels) || error("$path has duplicate Index values.")
+    X = [max.(Float64[df[i, c] for c in columns], 0.0) for i in 1:nrow(df)]   # solver noise can leave -1e-9
+    lineage = filter(c -> startswith(c, "GF_") || c in ("Parents", "Weights"), names(df))
+    meta = hcat(select(df, lineage), select(df, "EV_OpCost" => "Saved_EV_OpCost", "CVaR_OpCost" => "Saved_CVaR_OpCost"))
+    return labels, X, meta
+end
+
+function reevaluate_summary_plans(SPs, inputs::Dict, settings::Dict, summary_csv::String, results_folder::String, summary_name::String; rows = nothing, kwargs...)
+    labels, X, meta = read_summary_plans(summary_csv, inputs)
+    idx = rows === nothing ? collect(eachindex(X)) : collect(rows)
+    done = evaluate_portfolios(SPs, inputs, settings, labels[idx], X[idx], meta[idx, :], results_folder, summary_name; kwargs...)
+    # The saved costs of GridFill plans are from the same solves, so a large difference means other inputs
+    df = CSV.read(joinpath(results_folder, "Summary_$(summary_name).csv"), DataFrame)
+    difference = maximum(abs.(df.EV_OpCost .- df.Saved_EV_OpCost) ./ max.(abs.(df.Saved_EV_OpCost), 1.0))
+    @info("Re-evaluated $(length(done)) plans; expected op cost differs from the saved run by at most $(round(100difference; sigdigits = 3))%.")
+    difference > 1e-2 && @warn("Re-evaluated costs are more than 1% off the saved run's. Check that the inputs and settings are the run's own.")
     return done
 end

@@ -212,7 +212,6 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
     Ω = settings["Risk aversion weight"]
 
     # Sets
-    T = inputs["Number of periods"]
     S = size(P_s)[1] # number of demand scenarios
     F = size(P_f)[1] # number of fuel cost scenarios
     K = size(P_k)[1] # number of weather scenarios
@@ -229,14 +228,14 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
     system_cost = ev + tot_inv_cost
     sys_cost_risk = tot_inv_cost + Ω*ev + (1-Ω)*cvar
 
-    prices = collect(SPs_output[s,f,k]["Power price"] for s in 1:S, f in 1:F, k in 1:K)
-    prices_exp = sum(P_s[s]*P_f[f]*P_k[k]*sum(prices[s,f,k]) for s in 1:S, f in 1:F, k in 1:K)/length(prices[1,1,1])
+    # Average price in each zone, weighted by representative period
+    prices_by_zone_exp = sum(P_s[s]*P_f[f]*P_k[k]*average_prices(SPs_output[s,f,k]) for s in 1:S, f in 1:F, k in 1:K)
+    prices_exp = sum(prices_by_zone_exp)/Z   # simple average of the zones
 
     cost_by_zone_base = collect(SPs_output[s,f,k]["Cost by zone"] for s in 1:S, f in 1:F, k in 1:K)
     CO2_by_zone_base = collect(SPs_output[s,f,k]["Emissions by zone"] for s in 1:S, f in 1:F, k in 1:K)
     cost_by_zone_exp = sum(P_s[s]*P_f[f]*P_k[k]*cost_by_zone_base[s,f,k] for s in 1:S, f in 1:F, k in 1:K)
     co2_by_zone_exp = sum(P_s[s]*P_f[f]*P_k[k]*CO2_by_zone_base[s,f,k] for s in 1:S, f in 1:F, k in 1:K)
-    prices_by_zone_exp = sum(P_s[s]*P_f[f]*P_k[k]*sum(prices[s,f,k][t,:] for t in 1:T) for s in 1:S, f in 1:F, k in 1:K)/length(prices[1,1,1][:,1])
 
     co2 = collect(SPs_output[s,f,k]["Emissions"] for s in 1:S, f in 1:F, k in 1:K)
     co2_exp = sum(P_s[s]*P_f[f]*P_k[k]*co2[s,f,k] for s in 1:S, f in 1:F, k in 1:K)
@@ -251,13 +250,15 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
         insertcols!(df_syscost, string("Price_by_zone_base", "Zone", z) => prices_by_zone_exp[z])
     end
 
-    if settings["Write all scenarios flag"]
+    # One column per scenario (and zone, for prices): off by default, since the outcome file
+    # (Write_outcomes.jl) holds the same data and more in a fraction of the space
+    if settings["Per-scenario Summary columns"]
         for s in 1:S, f in 1:F, k in 1:K
             insertcols!(df_emissions, string("Emissions_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["Emissions"])
             insertcols!(df_syscost, string("OperatingCost_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["SP objective"])
             insertcols!(df_syscost, string("NSE_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["Non-served energy"])
             for z in 1:Z
-                insertcols!(df_syscost, string("avgPowerPrice_by_zone_D_", s, "_F_", f, "_W_", k, "_Zone", z) => sum(SPs_output[s,f,k]["Power price"][:,z])/length(SPs_output[1,1,1]["Power price"][:,z]))
+                insertcols!(df_syscost, string("avgPowerPrice_by_zone_D_", s, "_F_", f, "_W_", k, "_Zone", z) => average_prices(SPs_output[s,f,k])[z])
             end
         end
     end
@@ -277,14 +278,13 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
         system_cost_eval = ev_eval + tot_inv_cost
         sys_cost_risk_eval = tot_inv_cost + Ω*ev_eval + (1-Ω)*cvar_eval
 
-        prices_eval = collect(eval_SPs[s,f,k]["Power price"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-        prices_exp_eval = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*sum(prices_eval[s,f,k]) for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)/length(prices_eval[1,1,1])
+        prices_by_zone_eval_exp = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*average_prices(eval_SPs[s,f,k]) for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
+        prices_exp_eval = sum(prices_by_zone_eval_exp)/Z
 
         cost_by_zone_eval = collect(eval_SPs[s,f,k]["Cost by zone"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
         CO2_by_zone_eval = collect(eval_SPs[s,f,k]["Emissions by zone"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
         cost_by_zone_eval_exp = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*cost_by_zone_eval[s,f,k] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
         co2_by_zone_eval_exp = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*CO2_by_zone_eval[s,f,k] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-        prices_by_zone_eval_exp = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*sum(prices_eval[s,f,k][t,:] for t in 1:T) for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)/length(prices_eval[1,1,1][:,1])
 
         co2_eval = collect(eval_SPs[s,f,k]["Emissions"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
         co2_exp_eval = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*co2_eval[s,f,k] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
@@ -302,13 +302,13 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
             insertcols!(df_syscost, string("Price_by_zone_eval", "Zone", z) => prices_by_zone_eval_exp[z])
         end
 
-        if settings["Write all scenarios flag"]
+        if settings["Per-scenario Summary columns"]
             for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval
                 insertcols!(df_emissions, string("Emissions_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["Emissions"])
                 insertcols!(df_syscost, string("OperatingCost_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["SP objective"])
                 insertcols!(df_syscost, string("NSE_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["Non-served energy"])
                 for z in 1:Z
-                    insertcols!(df_syscost, string("avgPowerPrice_by_zone_Eval_D_", s, "_F_", f, "_W_", k, "_Zone", z) => sum(eval_SPs[s,f,k]["Power price"][:,z])/length(eval_SPs[1,1,1]["Power price"][:,z]))
+                    insertcols!(df_syscost, string("avgPowerPrice_by_zone_Eval_D_", s, "_F_", f, "_W_", k, "_Zone", z) => average_prices(eval_SPs[s,f,k])[z])
                 end
             end
         end

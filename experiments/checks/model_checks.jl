@@ -156,7 +156,8 @@ the *_eval files are covered too.
 
 function test_case_file_flag(test_index = "case_file_flag")
     probs = [0.5, 0.5]
-    sp(x) = Dict{String,Any}("Power price" => fill(x, 2, 1), "Cost by zone" => [x], "Emissions by zone" => [x], "Emissions" => x,
+    outcomes(x) = reduce(hcat, [name == "price_avg" ? [2x] : [x] for name in outcome_names()])   # price sum over 2 hours
+    sp(x) = Dict{String,Any}("Power price" => fill(x, 2, 1), "Outcomes by zone" => outcomes(x), "Hours" => 2.0, "Cost by zone" => [x], "Emissions by zone" => [x], "Emissions" => x,
                              "SP objective" => x, "Generation" => fill(x, 1, 2), "Load shedding" => fill(0.0, 2, 1), "Non-served energy" => 10x)
     SPs = reshape([sp(1.0), sp(2.0)], 2, 1, 1)
     inputs = Dict{String,Any}("Demand scenario probabilities" => probs, "Gas price scenario probabilities" => [1.0], "Weather scenario probabilities" => [1.0],
@@ -165,7 +166,7 @@ function test_case_file_flag(test_index = "case_file_flag")
     results = Dict{String,Any}("MP" => Dict{String,Any}("Capacity" => [10.0], "Line expansion" => [1.0], "Inv_cost" => 5.0, "Inv cost by zone" => [5.0]),
                                "SPs" => SPs, "CVaR" => 2.0, "Expected Value" => 1.5, "SPs_eval" => SPs, "CVaR_Eval" => 2.0, "Expected Value Eval" => 1.5,
                                "Gaps" => [0.1, 0.01], "Capacity per iteration" => [[9.0], [10.0]], "Time MP hist" => [0.1, 0.1], "Time SP hist" => [0.2, 0.2])
-    settings(on) = Dict{String,Any}("Risk aversion weight" => 0.5, "Write all scenarios flag" => true, "Run settings" => Dict{String,Any}("Write case files" => on))
+    settings(on) = Dict{String,Any}("Risk aversion weight" => 0.5, "Write all scenarios flag" => true, "Per-scenario Summary columns" => true, "Run settings" => Dict{String,Any}("Write case files" => on))
 
     root = mktempdir()
     folder_on, folder_off = joinpath(root, "on", "Case"), joinpath(root, "off", "Case")
@@ -176,7 +177,8 @@ function test_case_file_flag(test_index = "case_file_flag")
     @assert sort(readdir(folder_on)) == expected "on should write every case file, got $(readdir(folder_on))"
     @assert !isdir(folder_off) "off should not create the case folder"
     @assert all(a == b for (a, b) in zip(dfs_on, dfs_off)) "the flag should not change what feeds the Summary"
-    @assert count(startswith("OperatingCost_D_"), names(dfs_off[2])) == 2 "per-scenario Summary columns follow \"Write all scenarios flag\", not this flag"
+    @assert count(startswith("OperatingCost_D_"), names(dfs_off[2])) == 2 "per-scenario Summary columns follow their own setting, not this flag"
+    @assert dfs_off[2][1, "Price_by_zone_baseZone1"] ≈ sum(probs .* [1.0, 2.0]) "the average price should be the hourly price, which is flat here"
 
     for prefix in ("NSE_D_", "NSE_Eval_D_"), s in 1:2
         @assert dfs_off[2][1, "$(prefix)$(s)_F_1_W_1"] == SPs[s,1,1]["Non-served energy"] "$(prefix)$(s)_F_1_W_1 should hold its scenario's NSE"
@@ -197,7 +199,7 @@ end
 
 #=========
 
-Subproblem payload (write_subproblem_results): the hourly series other than the price are only
+Subproblem payload (write_subproblem_results): the hourly series are only
 built when the case files' time series get written ("Write case files" and "Write all scenarios
 flag"). Without them the Summary rows (make_results_mapping_dfs) and the cut terms are unchanged.
 Serial subproblems, so each solve reads the settings passed to it.
@@ -217,11 +219,10 @@ function test_summary_payload(test_index = "summary_payload")
     cap, line = 0.2 .* inputs["Capacity upper bounds"] .* rand(Xoshiro(3), R), 100 .* rand(Xoshiro(4), L)
     full = run_all_subproblems(SPs, inputs, with_series(true), cap, line; minimal_payload = false)
     lean = run_all_subproblems(SPs, inputs, with_series(false), cap, line; minimal_payload = false)
-    hourly = ("Generation", "Storage charging", "Storage discharging", "Load shedding", "Net Flow", "CRM dual", "CRM slack")
+    hourly = ("Power price", "Generation", "Storage charging", "Storage discharging", "Load shedding", "Net Flow", "CRM dual", "CRM slack")
     @assert all(haskey(full[1], k) for k in ("Generation", "Load shedding", "Net Flow")) "with the time series on, the hourly outputs should be there"
-    @assert !any(haskey(o, k) for o in lean for k in hourly) "with the time series off, only the price should be hourly"
-    @assert all(haskey(o, "Power price") for o in lean) "the Summary needs the price"
-    for k in ("SP objective", "capacity dual", "line dual", "Block SP objective", "Block capacity dual", "Cost by zone", "Emissions by zone", "Emissions", "Non-served energy", "Power price")
+    @assert !any(haskey(o, k) for o in lean for k in hourly) "with the time series off, nothing should be hourly"
+    for k in ("SP objective", "capacity dual", "line dual", "Block SP objective", "Block capacity dual", "Cost by zone", "Emissions by zone", "Emissions", "Non-served energy", "Outcomes by zone", "Annual generation", "Hours")
         @assert all(a[k] == b[k] for (a, b) in zip(full, lean)) "$k differs with the time series off"
     end
     inv, inv_zone = investment_cost(vcat(cap, line), inputs)
@@ -259,7 +260,7 @@ function test_subproblems_batch(test_index = "sp_batch")
             a, b = batch[i][I], single[I]
             @assert isapprox(a["SP objective"], b["SP objective"]; rtol = 1e-6) "point $i scenario $(Tuple(I)): objective $(a["SP objective"]) vs $(b["SP objective"])"
             @assert isapprox(a["capacity dual"], b["capacity dual"]; rtol = 1e-5, atol = 1e-3) "point $i scenario $(Tuple(I)): capacity duals differ"
-            @assert haskey(a, "Power price") "full payload expected"
+            @assert haskey(a, "Outcomes by zone") "full payload expected"
         end
     end
     @info("[$(test_index)] PASSED: run_subproblems_batch matches run_all_subproblems on 3 points × $(length(SPs)) scenarios.")

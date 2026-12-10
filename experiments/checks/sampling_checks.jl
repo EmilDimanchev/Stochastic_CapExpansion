@@ -67,7 +67,7 @@ function test_gridfill_real_model(test_index = "gridfill_real")
     for col in ("EV_OpCost", "CVaR_OpCost", "Parents", "Weights", "GF_Batch", "GF_Layer", "GF_Attempt", "GF_Mid_EV", "GF_LB_CVaR", "GF_Pred_v", "GF_Novelty")
         @assert col in names(df) "Summary is missing $col"
     end
-    settings["Write all scenarios flag"] && @assert count(startswith("OperatingCost_D_"), names(df)) == S * F * K "per-scenario op cost columns missing"
+    settings["Per-scenario Summary columns"] && @assert count(startswith("OperatingCost_D_"), names(df)) == S * F * K "per-scenario op cost columns missing"
     @assert isapprox(df.EV_OpCost, [solve_ev(fs) for fs in solved]; rtol = 1e-9) "Summary labels must be the solved values"
     @info("[$(test_index)] PASSED: pool cuts match, GridFill rows bracketed and written to $(folder).")
     return true

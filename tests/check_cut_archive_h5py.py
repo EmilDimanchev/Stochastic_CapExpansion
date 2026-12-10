@@ -3,12 +3,13 @@ Independent check of a cut archive, read the way the dashboard's data step would
 
 Usage:
   python3 tests/check_cut_archive_h5py.py outputs/Test_cx_1/Summary/cut_archive_pareto.h5 \
-      outputs/Test_cx_1/Summary/Summary_pareto.csv
+      outputs/Test_cx_1/Summary/Summary_pareto.csv [outputs/Test_cx_1/Summary/outcomes_pareto.h5]
 
 It shares no code with src/results/Export_cuts.jl, so a wrong column order, scenario order or
 array orientation in the file makes it fail. For every plan and scenario, the floor from the
 file, LB_s(x) = sum over blocks b of max_k (alpha_k + beta_k . x) over the cuts of (s, b), is
-compared with the operating cost the run wrote to the Summary CSV.
+compared with the operating cost the run wrote to the outcome file, or without one, to the Summary's
+per-scenario columns ("Per-scenario Summary columns" on, or a run from before the outcome file).
 """
 
 import sys
@@ -36,8 +37,20 @@ def read_beta(f, n_vars):
     return f["cuts/beta"][()]
 
 
-def main(archive_path, summary_path, relative_tolerance=1e-4):
+def scenario_costs(summary, outcome_path):
+    """Operating cost as a table: plan ids x scenario labels."""
+    if outcome_path is None:
+        prefix = "OperatingCost_"
+        wide = summary[[c for c in summary.columns if c.startswith(prefix + "D_")]]
+        return wide.rename(columns=lambda c: c[len(prefix) :])
+    with h5py.File(outcome_path, "r") as f:
+        cost = f["by_zone/op_cost"][()].astype(np.float64).sum(axis=2)
+        return pd.DataFrame(cost, index=text(f["plans/id"][()]), columns=text(f["scenarios/label"][()]))
+
+
+def main(archive_path, summary_path, outcome_path=None, relative_tolerance=1e-4):
     summary = pd.read_csv(summary_path).set_index("Index")
+    costs = scenario_costs(summary, outcome_path)
 
     with h5py.File(archive_path, "r") as f:
         names = text(f["vars/name"][()])
@@ -62,7 +75,7 @@ def main(archive_path, summary_path, relative_tolerance=1e-4):
     print(f"plans/x vs Summary capacity columns: max relative difference {x_error.max():.2e}")
     assert x_error.max() < 1e-5, "plans/x doesn't match the Summary"
 
-    # Floor per plan and scenario, against the Summary's per-scenario operating cost
+    # Floor per plan and scenario, against the run's per-scenario operating cost
     checked_plans = [i for i, plan in enumerate(plan_ids) if plan not in failed]
     gaps = []
     for s, label in enumerate(labels, start=1):
@@ -71,15 +84,15 @@ def main(archive_path, summary_path, relative_tolerance=1e-4):
             rows = (scenario == s) & (block == b)
             assert rows.any(), f"scenario {s}, block {b} has no cuts"
             floor = floor + (alpha[rows, None] + beta[rows] @ plan_x[checked_plans].T).max(axis=0)
-        cost = summary.loc[[plan_ids[i] for i in checked_plans], f"OperatingCost_{label}"].to_numpy()
+        cost = costs.loc[[plan_ids[i] for i in checked_plans], label].to_numpy()
         gaps.append((cost - floor) / np.maximum(np.abs(cost), 1.0))
     gaps = np.concatenate(gaps)
 
     print(f"Cuts {len(alpha)}, scenarios {len(labels)} x {n_blocks} blocks, variables {len(names)}, plans {len(plan_ids)}")
     print(f"(Op_s - LB_s) / Op_s over {gaps.size} pairs: min {gaps.min():.2e}, max {gaps.max():.2e}, mean {gaps.mean():.2e}")
-    assert np.abs(gaps).max() < relative_tolerance, "floors from the file don't match the Summary's op costs"
+    assert np.abs(gaps).max() < relative_tolerance, "floors from the file don't match the run's op costs"
     print("PASSED")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    main(*sys.argv[1:4])

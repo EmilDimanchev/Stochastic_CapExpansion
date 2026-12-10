@@ -467,7 +467,8 @@ end
 
 # How each write_subproblem_results key combines across a scenario's time blocks (in block order).
 # Totals add up, the solve status is the worst block's, and hourly series are stacked along time.
-const BLOCK_SUM_KEYS = ("SP objective", "capacity dual", "line dual", "Cost by zone", "Emissions by zone", "Emissions", "Non-served energy")
+const BLOCK_SUM_KEYS = ("SP objective", "capacity dual", "line dual", "Cost by zone", "Emissions by zone", "Emissions", "Non-served energy",
+                        "Outcomes by zone", "Annual generation", "Hours")
 const BLOCK_TIME_ROW_KEYS = ("Power price", "Load shedding", "Net Flow", "CRM dual", "CRM slack")        # T × ·
 const BLOCK_TIME_COLUMN_KEYS = ("Generation", "Storage charging", "Storage discharging")                # · × T
 
@@ -687,16 +688,20 @@ function write_subproblem_results(ED::Model, inputs, settings; minimal_payload::
     end
     output["Cost by zone"] = value.(ED[:cost_by_zone]).*settings["Scaling factor cost"]
     output["Emissions by zone"] = value.(ED[:emissions_by_zone])
-    output["Power price"] = dual.(ED[:power_balance]).*settings["Scaling factor cost"]./t_weights
     generation = value.(ED[:g])
     output["Emissions"] = sum(t_weights[t]*generation[r,t]*co2_factors[r] for r in 1:G, t in 1:T)
     # Annual MWh over all zones and NSE segments (voluntary curtailment included), for the Summary
     nse = value.(ED[:total_nse])
     output["Non-served energy"] = sum(t_weights[t]*nse[t,z] for t in 1:T, z in 1:Z)*settings["Scaling factor demand"]
-    # Hourly series other than the price are read only by write_raw_scenario_results, so they're only
-    # built when it will run. At 16 zones they're ~90% of a full payload (GridFill brought ~119 GB of
-    # them back to main per 64-sample batch, unused).
+    # Annual results by zone and by generator, for the outcome file (src/results/Write_outcomes.jl)
+    output["Outcomes by zone"] = zonal_outcomes(ED, inputs, settings)
+    output["Annual generation"] = vec(sum(generation .* t_weights'; dims = 2)).*settings["Scaling factor demand"]   # MWh
+    output["Hours"] = sum(t_weights)
+    # Hourly series are read only by write_raw_scenario_results, so they're only built when it will
+    # run. At 16 zones they'd be nearly all of a full payload (the prices alone came to ~2 GB on main
+    # per 64-sample GridFill batch, and the rest to ~119 GB).
     if writes_scenario_time_series(settings)
+        output["Power price"] = dual.(ED[:power_balance]).*settings["Scaling factor cost"]./t_weights
         output["Load shedding"] = nse
         output["Net Flow"] = value.(ED[:flow])
         if crm_flag

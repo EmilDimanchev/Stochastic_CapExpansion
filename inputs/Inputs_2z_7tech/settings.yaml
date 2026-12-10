@@ -1,7 +1,8 @@
 Results folder path: <results_path>
 Solver: HiGHS
 
-Write all scenarios flag: true # If true, adds per-scenario columns to the Summary and, when "Write case files" is on, writes the per-scenario time series (generation/price/nse.csv). If false, neither is written
+Write all scenarios flag: true # If true and "Write case files" is on, writes the per-scenario time series (generation/price/nse.csv)
+Per-scenario Summary columns: false # true: add a column to the Summary for every scenario's op cost, emissions and NSE, and every scenario and zone's price. Those are in the outcome file anyway ("Outcome export settings"), and at 16 zones the columns made the Summary 125 MB
 # Risk
 Risk aversion flag: false
 Risk aversion weight: 0.5
@@ -126,8 +127,15 @@ Cut settings: # cut pool, see src/model/benders/cut_pool.jl
   Max rounds: 5 # separation rounds per MP solve before the sub-problems run
   Seed scope: "group" # cuts live at the start of each solve: "group" (every cut that bound in this MGA vector so far, or in the previous vector for its first solve; all anchors are one group), "last solve" (only the cuts binding at the previous solve's final master solve), "none" (no cuts; separation restores them)
 
+Outcome export settings: # results by plan, scenario and zone, see src/results/Write_outcomes.jl
+  Export outcomes: true # write Summary/outcomes_<Summary name>.h5
+  Generation by scenario: false # also keep each generator's annual MWh in every scenario, not just its expected value (~400 MB before compression at 16 zones)
+
 Cut export settings: # pruned cut archive for the Grid Options Explorer, see src/results/Export_cuts.jl
   Export cuts: false # true: write Summary/cut_archive_<Summary name>.h5 at the end of the run
+  Distillation: "cuts" # "planes": one plane per scenario and plan, the sum of each block's best cut there (small and fast; the loss between plans is measured and reported, not bounded).
+                         # "cuts": prune the cuts until the gap tolerance holds. The blend, repair, gap, near-active and duplicate settings below are for "cuts"
+                         # ("Held-out blends" and the parent counts also set where the planes' loss is measured).
   3-parent blends: 14000 # probe points: Dirichlet(1,1,1) blends of three solved plans, as GridFill builds
   2-parent blends: 4000
   Sparse blends: 2000 # probe points: blends of 2 to "Max sparse parents" plans

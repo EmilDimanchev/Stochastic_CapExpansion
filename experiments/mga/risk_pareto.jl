@@ -7,12 +7,12 @@ Main MGA functions for running stochastic exploration with Benders and MGA, incl
 ==============================#
 
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
-function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict, results_folder::String, summary_folder::String; budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(), mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(), sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(), cut_export_settings::AbstractDict = Dict())
+function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict, results_folder::String, summary_folder::String; budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(), mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(), sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(), cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict())
 
     write_scenario_selection(inputs, summary_folder)
     built_with_time_series = writes_scenario_time_series(settings)   # what the subproblems were built to return
     settings = resolve_all_settings(settings, Dict("Budget settings" => budget_settings, "Cap settings" => cap_settings, "Mapping settings" => mapping_settings,
-                                                   "Run settings" => run_settings, "Sampling settings" => sampling_settings, "Cut settings" => cut_settings, "Cut export settings" => cut_export_settings))
+                                                   "Run settings" => run_settings, "Sampling settings" => sampling_settings, "Cut settings" => cut_settings, "Cut export settings" => cut_export_settings, "Outcome export settings" => outcome_export_settings))
     budget_settings = settings["Budget settings"]
     sampling_settings = settings["Sampling settings"]
     cap_settings = settings["Cap settings"]
@@ -20,6 +20,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     run_settings = settings["Run settings"]
     cut_export_settings = settings["Cut export settings"]
     export_cuts = cut_export_settings["Export cuts"]
+    export_cuts && cut_export_config(cut_export_settings)   # a bad or missing export setting stops the run now, not at the end
     # Workers keep the settings the subproblems were built with, and only return the hourly series when
     # those settings write them (write_subproblem_results). An override here can't reach them.
     writes_scenario_time_series(settings) == built_with_time_series ||
@@ -40,6 +41,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     mapping = mapping_settings["Mapping"]
     if mapping
         @info("Mapping on")
+        settings["Per-scenario Summary columns"] = true   # the outcome file holds final solves only, not the Benders iterates mapping records
     end
     sampling_method = sampling_settings["Method"]
     sampling_method in SAMPLING_METHODS || error("Unknown sampling \"Method\" $(sampling_method); use one of $(SAMPLING_METHODS).")
@@ -116,6 +118,14 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     gridfill_picks = GridFillPick[]
     cut_store = Ref{Union{CutTable,Nothing}}(nothing)   # GridFill's cut table, for the cut export
     var_names = capacity_variable_names(inputs)
+    # Results by plan, scenario and zone (src/results/Write_outcomes.jl): recorded at every final
+    # solve and GridFill sample, next to its Summary row. Nothing with "Export outcomes" off.
+    outcomes = outcome_writer(inputs, settings, summary_folder, summary_name; run_id = "$(summary_name) | $(results_folder)")
+    finish_outcome_file!() = try
+        finish_outcomes!(outcomes)
+    catch e
+        @error("Outcome export failed; the run's other results are unaffected", exception = (e, catch_backtrace()))
+    end
     bank_record!(label, out, folder) = use_bank && begin
         fs = record_final_solve!(bank, label, out, inputs)
         sampling_method == "GridFill" && sampling_settings["Write gradients"] && write_gradient_file(folder, fs, var_names)
@@ -156,6 +166,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
         log_detail("Risk adjusted system cost of " * "Risk weight $risk" * " solution: $((1-risk_aversion_weight)*output["CVaR"] + risk_aversion_weight*output["Expected Value"]+ output["MP"]["Inv_cost"])")
 
 
+        record_outcomes!(outcomes, case_name, output)
         bank_record!(case_name, output, results_destination)
         release_heavy_payload!(output)
         log_memory_status("after $case_name (cut pool $(pool_size()) cuts, bank $(length(bank)) plans)")
@@ -231,6 +242,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                         push!(results_syscost, df_syscost)
                         push!(results_emissions, df_emissions)
                     end
+                    record_outcomes!(outcomes, run_name, output_random)
                     bank_record!(run_name, output_random, results_destination)
                     release_heavy_payload!(output_random)
 
@@ -268,6 +280,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                                         push!(results_syscost, df_syscost)
                                         push!(results_emissions, df_emissions)
                                     end
+                                    record_outcomes!(outcomes, cap_run_name, cap_output)
                                     bank_record!(cap_run_name, cap_output, results_destination)
                                     release_heavy_payload!(cap_output)
                                 catch e
@@ -299,6 +312,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                     @warn("Summary checkpoint failed", exception = (e, catch_backtrace()))
                 end
             end
+            flush_outcomes!(outcomes)
             log_memory_status("after MGA vector $iteration of $iterations (cut pool $(pool_size()) cuts, bank $(length(bank)) plans, $(sum(nrow, results_cap; init = 0)) summary rows)")
         end
         #write_gaps!(gaps, run_labels, joinpath(results_path, "Gaps"))
@@ -310,9 +324,13 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
             # GridFill_k rows carry lineage + prediction columns (GF_*). The Summary is rewritten
             # after every batch with the MGA rows plus the samples solved so far.
             n_mga = length(results_cap)
-            checkpoint(c, s, e, l) = write_exploration_results!(vcat(results_cap[1:n_mga], c), vcat(results_syscost[1:n_mga], s), vcat(results_emissions[1:n_mga], e),
-                                                                summary_folder, vcat(run_labels, l), summary_name; mapping = mapping)
-            @time rows_cap, rows_syscost, rows_emissions, gf_labels = run_gridfill_sampling!(bank, cut_pool, MP, SPs, inputs, settings, sampling_settings; checkpoint = checkpoint, results_folder = results_folder, pick_log = gridfill_picks, cut_store = cut_store)
+            checkpoint(c, s, e, l) = begin
+                flush_outcomes!(outcomes)
+                write_exploration_results!(vcat(results_cap[1:n_mga], c), vcat(results_syscost[1:n_mga], s), vcat(results_emissions[1:n_mga], e),
+                                           summary_folder, vcat(run_labels, l), summary_name; mapping = mapping)
+            end
+            evaluate(args...) = evaluate_gridfill_batch(args...; outcomes = outcomes)
+            @time rows_cap, rows_syscost, rows_emissions, gf_labels = run_gridfill_sampling!(bank, cut_pool, MP, SPs, inputs, settings, sampling_settings; checkpoint = checkpoint, evaluate = evaluate, results_folder = results_folder, pick_log = gridfill_picks, cut_store = cut_store)
             append!(results_cap, rows_cap)
             append!(results_syscost, rows_syscost)
             append!(results_emissions, rows_emissions)
@@ -322,6 +340,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
         log_memory_status("before final summary write ($(length(run_labels)) runs)")
         t_final = @elapsed write_exploration_results!(results_cap, results_syscost, results_emissions, summary_folder, run_labels, summary_name; mapping = mapping)
         @info("Final summary write: $(round(t_final; digits=3)) s; total checkpoint time $(round(checkpoint_time; digits=3)) s")
+        finish_outcome_file!()
         # Last, and guarded, so a failed export can't affect anything the run has already written
         if export_cuts
             @info("=== Cut export")
@@ -338,12 +357,15 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
         log_done()
         return vectors
     end
+    finish_outcome_file!()
     log_done()
 end
 
 function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::String, summary_folder::String; budget_multiplier::Float64 = 1.1, vector_set::Union{AbstractVector, Nothing} = nothing, scenario::Int = -1)
     write_scenario_selection(new_inputs, summary_folder)
     configure_parallel_workers!(settings)
+    # These solves aren't in an outcome file, so their per-scenario results go in the Summary
+    settings = merge(settings, Dict("Per-scenario Summary columns" => true))
 
     # Result containers
     outputs = []
