@@ -1,6 +1,26 @@
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Stochastic equilibrium model algorithm
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#=====================================
+
+Benders decomposition loops for the two-stage capacity expansion model
+
+The master problem (master_planning.jl) chooses capacities; one economic-dispatch subproblem per
+scenario and time block (worker_functions.jl) prices them and returns a cut. Two loops drive this:
+
+  benders_algorithm  cost solve: minimize inv + w·E[op cost] + (1 - w)·CVaR[op cost] (the
+                     risk-weight anchors)
+  mga_benders        MGA solve: minimize a capacity direction subject to budget constraints on
+                     cost (each MGA vector, budget level and wing cap)
+
+Both run the same iteration: solve the master (with cut separation, cut_pool.jl), solve every
+subproblem at its plan, compute the bounds, stop at convergence or add one cut per subproblem.
+The cost formulas they share (expected_cost, risk_weighted_cost, compute_cvar, ...) and the
+end-of-solve work (finish_converged_solve!) are defined below the loops.
+
+Notation: S, F, K: demand, gas price and weather scenario counts; B: time blocks per scenario;
+θ: S × F × K operating costs; w: risk weight (1 = expected cost only, 0 = CVaR only); ψ: CVaR tail
+fraction ("Value-at-Risk percent"); LB, UB: lower and upper bounds; gap = (UB - LB) / |LB|.
+Costs inside the loops are in units of settings["Scaling factor cost"] dollars.
+
+=====================================#
 
 
 export benders_algorithm
@@ -76,8 +96,35 @@ function bound_risk_weight(MP::Model, risk_aversion_weight)
     return w
 end
 
-# SPs (and Eval_SPs) are SubproblemSets; not annotated because worker_functions.jl is included after this file
-# risk_aversion_weight defaults to the weight of the master's objective (bound_risk_weight).
+"""
+    benders_algorithm(inputs, settings, MP, SPs, case_name; Eval_SPs, mapping, risk_aversion_weight, cut_pool, solve_type, mga_vector)
+
+Solves the master's cost objective, inv + w·E[θ] + (1 - w)·CVaR_ψ[θ], by Benders decomposition, where
+w is the risk weight MP's objective was set with (set_objective_bendersMP!; `risk_aversion_weight`,
+if passed, must agree) and θ the S × F × K scenario operating costs from the subproblems SPs.
+
+Each iteration j solves the master (separate!), solves the subproblems at its plan, and bounds the
+objective: LB is the master's objective value (the best so far is kept), UB the cost of the best
+plan evaluated so far (inv + w·E[θ] + (1 - w)·CVaR[θ]), gap = (UB - LB) / |LB|. At gap <=
+"Convergence tolerance" the master is re-solved and its plan evaluated with the full payload
+(finish_converged_solve!); otherwise one cut per subproblem (scenario × time block) is added. A
+solve that hasn't converged after "Max iterations" errors.
+
+- `Eval_SPs`: evaluation subproblems the final plan is also scored on (results "SPs_eval",
+  "CVaR_Eval", "Expected Value Eval").
+- `mapping`: keep every iterate within "Mapping gap threshold" (results "All MP/SP outputs per
+  iteration", "CVaR_hist", "Expected Value hist", from "first_write"), and turn regularization off
+  once the first one is kept. Ignored at w = 0, whose iterates are unbounded in expected cost.
+  Mapping needs each iterate's full subproblem results, so it also turns minimal_payload off.
+- minimal_payload (internal): during the iterations the subproblems return only what the cuts and
+  bounds need; the final evaluation always gets the full payload.
+- `cut_pool`, `solve_type`, `mga_vector`: the shared CutPool, the "Prune window" key for this solve,
+  and the seed group (0 for the anchors; see seed!).
+
+SPs and Eval_SPs are SubproblemSets; not annotated because worker_functions.jl is included after
+this file. Returns the results Dict ("MP", "SPs", "CVaR", "Expected Value", "Gaps", "LB_hist",
+"UB_hist", timings, ...).
+"""
 function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_name::String; Eval_SPs = nothing, mapping = false, risk_aversion_weight = nothing, cut_pool = CutPool(settings), solve_type::String = "Anchor", mga_vector::Int = 0)
     J_max = max_benders_iterations(settings)
     risk_aversion_weight = bound_risk_weight(MP, risk_aversion_weight)
@@ -194,6 +241,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         expected_value = expected_cost(sp_obj_per_iter, P, P_f, P_k)/scale
         cvar_estimate = 0.0
     
+        # Always true for a real SubproblemSet; kept for a possible single-scenario comparison case
         if all(scenario_dims(SPs) .>= (1,1,1))
             cvar_estimate = compute_cvar(sp_obj_per_iter, P, P_f, P_k, VaR_Percent)/scale
         end
@@ -427,6 +475,14 @@ function finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w
     return output_mp, sp_all_results
 end
 
+"""
+    compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
+
+CVaR at tail fraction ψ = VaR_Percent of the S × F × K operating costs SP_obj: the probability-
+weighted mean of the worst ψ share of outcomes, with scenario (s, f, k) weighted P[s]·P_f[f]·P_k[k]
+(normalized to sum to 1). The scenario on the tail's boundary counts with the part of its
+probability that fits (_cvar_tail_weights_sorted).
+"""
 function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
     ψ = VaR_Percent # tail fraction: CVaR is the mean of the worst ψ share of outcomes
     if !(0.0 < ψ <= 1.0)
@@ -497,8 +553,26 @@ function cvar_tail_weights(θ::AbstractVector, p::AbstractVector, ψ::Real)
     return weights
 end
 
-# solve_type is "Budget", "EV cap" or "CVaR cap" (the keys of Cut settings' "Prune window").
-# SPs (and Eval_SPs) are SubproblemSets; not annotated because worker_functions.jl is included after this file
+"""
+    mga_benders(inputs, settings, MP, SPs, budgets, case_name; Eval_SPs, mapping, cut_pool, solve_type, mga_vector)
+
+Solves an MGA problem by Benders decomposition: MP's objective is a capacity direction
+(set_objective_bendersMP!(MP, "Capacity", ...)) and `budgets` holds the budget constraints on cost
+already in MP (budget type => right-hand side, or for "Transformed" a Dict with "budget",
+"transform_cvar" and "transform_sys"; see add_budget_constraint_bendersMP).
+
+Each iteration solves the master, solves the subproblems at its plan and, per budget type, takes
+the budget's right-hand side as LB and the plan's cost under that type as UB (the smallest so far
+is kept, costs in units of settings["Scaling factor cost"]): gap = (UB - LB) / |LB|. The solve has
+converged when the largest gap is within "Budget convergence tolerance" of 0, or every gap is at most
+"Convergence tolerance" (for each budget, some plan evaluated so far is within it). Then the master is
+re-solved and its plan evaluated with the full payload (finish_converged_solve!); otherwise one cut
+per subproblem is added. "System_Weighted_CVaR" budgets use settings["Risk aversion weight"] as w.
+
+`Eval_SPs`, `mapping`, minimal_payload, `cut_pool` and `mga_vector` work as in benders_algorithm
+(here mapping is never switched off and regularization is not used). `solve_type` is "Budget", "EV
+cap" or "CVaR cap", the keys of Cut settings' "Prune window". Returns the results Dict.
+"""
 function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict, case_name::String; Eval_SPs = nothing, mapping = false, cut_pool = CutPool(settings), solve_type::String = "Budget", mga_vector::Int = 0)
     J_max = max_benders_iterations(settings)
     solve_start = time()
@@ -622,6 +696,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         # Make UB cost estimates based on current SP solutions
         expected_value = expected_cost(sp_obj_per_iter, P, P_f, P_k)/scale
         cvar_estimate = 0.0
+        # Always true for a real SubproblemSet; kept for a possible single-scenario comparison case
         if isnothing(Eval_SPs) || all(scenario_dims(SPs) .>= (1,1,1))
             cvar_estimate = compute_cvar(sp_obj_per_iter, P, P_f, P_k, VaR_Percent)/scale
         end
