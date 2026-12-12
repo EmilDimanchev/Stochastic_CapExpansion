@@ -129,7 +129,7 @@ function add_risk_terms!(MP::Model, inputs, settings)
     # CVaR parameters
     Ψ = settings["Value-at-Risk percent"] 
 
-    # Auxiliary varliables for CVaR
+    # Auxiliary variables for CVaR
     @variable(MP, u[s in 1:S, f in 1:F, k in 1:K] >= 0) # loss relative to VaR, $/MW
     @variable(MP, ζ) # VaR variable, $/MW
     
@@ -176,6 +176,21 @@ Runner
 
 =====================================#
 
+# The constraints of an infeasible MP that its solver's conflict analysis (IIS, compute_conflict!)
+# puts in the conflict. Throws whatever compute_conflict! throws for a solver without one.
+function conflicting_constraints(MP)
+    compute_conflict!(MP)
+    conflicts = ConstraintRef[]
+    for (F, S) in list_of_constraint_types(MP)
+        for con in all_constraints(MP, F, S)
+            if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
+                push!(conflicts, con)
+            end
+        end
+    end
+    return conflicts
+end
+
 # Solves the master as it stands and returns its outputs (write_outputs); errors if it can't be solved
 function run_planning_model(MP, settings, risk_aversion_weight)
     restore_master_basis!(MP) # no-op unless a level-set pass saved one
@@ -194,16 +209,7 @@ function run_planning_model(MP, settings, risk_aversion_weight)
     end
     if termination_status(MP) == MOI.INFEASIBLE_OR_UNBOUNDED || termination_status(MP) == MOI.INFEASIBLE
         @warn("Model did not solve to optimality. Status: ", termination_status(MP), "Conflicting constraints: ")
-        compute_conflict!(MP)
-        list_of_conflicting_constraints = ConstraintRef[];
-        for (F, S) in list_of_constraint_types(MP)
-            for con in all_constraints(MP, F, S)
-                if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                    push!(list_of_conflicting_constraints, con)
-                end
-            end
-        end
-        show_conflicts(list_of_conflicting_constraints)
+        show_conflicts(conflicting_constraints(MP))
         error("Model infeasible. See conflicting constraints above.")
     end
     termination_status(MP) == MOI.OPTIMAL || error("Master problem did not solve to optimality, even on the retry. Status: $(termination_status(MP))")
@@ -357,22 +363,15 @@ function level_set_regularization(MP, UB, LB, gamma, settings)
         optimize!(MP)
     end
     if infeasible
-        list_of_conflicting_constraints = ConstraintRef[];
         # The level-set solve runs on Clarabel when Solver == "HiGHS", which doesn't implement
         # compute_conflict!. Treat that as "no conflict identified" (the fallback branch below)
         # instead of crashing the whole run on a diagnostic.
-        try
-            compute_conflict!(MP)
-            for (F, S) in list_of_constraint_types(MP)
-                for con in all_constraints(MP, F, S)
-                    if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                        push!(list_of_conflicting_constraints, con)
-                    end
-                end
-            end
+        list_of_conflicting_constraints = try
+            conflicting_constraints(MP)
         catch e
             e isa ArgumentError || rethrow()
             @warn("Conflict analysis unavailable for the current optimizer: $(sprint(showerror, e))")
+            ConstraintRef[]
         end
         if isempty(list_of_conflicting_constraints)
             @warn("Level-set solve reported infeasible with no conflicting constraints identified - treating as a numerical solver failure rather than a real infeasibility, and falling back to the unstabilized solution for this iteration.")
@@ -476,7 +475,7 @@ function set_objective_bendersMP!(model, objective_type::String, inputs, setting
         delete!(model.ext, :objective_risk_weight)
         log_detail("Objective set to minimize capacity expression: $(objective_function(model))")
     else
-        error("Unsupported objective type. Please choose from 'Expectation', 'Weighted CVaR', or 'Capacity'.")
+        error("Unsupported objective type \"$objective_type\". Choose \"System_Expected\", \"System_Weighted_CVaR\" or \"Capacity\".")
     end
 end
 
