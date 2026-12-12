@@ -112,7 +112,6 @@ end
 function run_anchors!(run::ExplorationRun, weights)
     inputs, settings, MP = run.inputs, run.settings, run.MP
     scaling = settings["Scaling factor cost"]
-    risk_aversion_weight = settings["Risk aversion weight"]
     extreme_values = Dict()
     @info("=== Anchors: $(length(weights)) risk weights")
     for (i, risk) in enumerate(weights)
@@ -132,7 +131,7 @@ function run_anchors!(run::ExplorationRun, weights)
 
         log_detail("Risk weight $risk solution has investment cost of $(output["MP"]["Inv_cost"])")
         log_detail("Expected value system cost of " * "Risk weight $risk" * " solution: $(output["Expected Value"] + output["MP"]["Inv_cost"])")
-        log_detail("Risk adjusted system cost of " * "Risk weight $risk" * " solution: $((1-risk_aversion_weight)*output["CVaR"] + risk_aversion_weight*output["Expected Value"]+ output["MP"]["Inv_cost"])")
+        log_detail("Risk adjusted system cost of " * "Risk weight $risk" * " solution: $((1-risk)*output["CVaR"] + risk*output["Expected Value"]+ output["MP"]["Inv_cost"])")
         log_memory_status("after $case_name (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans)")
     end
     return extreme_values
