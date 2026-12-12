@@ -3,7 +3,10 @@
 Compares two golden runs (experiments/checks/golden_run.jl).
 
 Usage, from the repo root:
-  julia --project=. experiments/checks/golden_compare.jl <baseline_dir> <new_dir>
+  julia --project=. experiments/checks/golden_compare.jl <baseline_dir> <new_dir> [ignore_regex]
+
+ignore_regex (optional) drops matching lines from both sides of every text file and the log, for a
+change that is meant to remove or rename an output (e.g. "Contract (price|volume)").
 
 Each <dir> has a sibling <dir>.log (the run's stderr). Prints every difference and exits with
 status 1 if anything that should be deterministic changed. Two runs of identical code differ only
@@ -73,9 +76,10 @@ function files_under(dir)
 end
 
 # (problems, files compared, ITER|/SOLVE| lines); problems is a list of where => issues
-function compare_runs(base, new)
+function compare_runs(base, new; ignore = nothing)
     problems = Pair{String,Vector{String}}[]
-    seq_a, seq_b = solve_sequence(base * ".log"), solve_sequence(new * ".log")
+    keep(lines) = ignore === nothing ? lines : filter(l -> !occursin(ignore, l), lines)
+    seq_a, seq_b = keep(solve_sequence(base * ".log")), keep(solve_sequence(new * ".log"))
     isempty(seq_a) && push!(problems, "log" => ["no ITER|/SOLVE| lines in $(base).log"])
     seq_a == seq_b || push!(problems, "log ITER|/SOLVE| sequence" => line_diffs(seq_a, seq_b))
 
@@ -89,9 +93,9 @@ function compare_runs(base, new)
         issues = if endswith(f, ".csv")
             compare_csv(a, b)
         elseif basename(dirname(f)) == "h5"
-            line_diffs(filter(!isnothing, h5_line.(readlines(a), base)), filter(!isnothing, h5_line.(readlines(b), new)))
+            line_diffs(keep(filter(!isnothing, h5_line.(readlines(a), base))), keep(filter(!isnothing, h5_line.(readlines(b), new))))
         else
-            read(a) == read(b) ? String[] : line_diffs(readlines(a), readlines(b))
+            read(a) == read(b) ? String[] : line_diffs(keep(readlines(a)), keep(readlines(b)))
         end
         n += 1
         isempty(issues) || push!(problems, f => issues)
@@ -100,9 +104,9 @@ function compare_runs(base, new)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    length(ARGS) == 2 || error("usage: golden_compare.jl <baseline_dir> <new_dir>")
-    base, new = rstrip.(abspath.(ARGS), '/')
-    problems, n_files, n_lines = compare_runs(base, new)
+    length(ARGS) in (2, 3) || error("usage: golden_compare.jl <baseline_dir> <new_dir> [ignore_regex]")
+    base, new = rstrip.(abspath.(ARGS[1:2]), '/')
+    problems, n_files, n_lines = compare_runs(base, new; ignore = length(ARGS) == 3 ? Regex(ARGS[3]) : nothing)
     if isempty(problems)
         println("GOLDEN MATCH: $n_files files and $n_lines ITER|/SOLVE| lines identical")
     else
