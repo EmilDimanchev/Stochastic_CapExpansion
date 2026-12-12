@@ -62,6 +62,7 @@ function job_memory(; cgroup_root::AbstractString = "/sys/fs/cgroup", self_cgrou
     end
 end
 
+# job_memory without its error guard, for tests with a fake cgroup tree
 function _job_memory(cgroup_root, self_cgroup)
     isfile(self_cgroup) || return nothing
     lines = readlines(self_cgroup)
@@ -90,6 +91,7 @@ function _job_memory(cgroup_root, self_cgroup)
     return best
 end
 
+# A file's contents, or nothing if it doesn't exist
 tryread_string(path) = isfile(path) ? read(path, String) : nothing
 
 # Memory of every worker, gathered in parallel. Empty when there are no workers.
@@ -102,6 +104,10 @@ function worker_memory()
     return pids, mems
 end
 
+# Prints one MEM| line: main's RSS and live heap, the workers' private RSS and live heap (totals and
+# maxima; left out when include_workers is false), the job's cgroup usage and limit (the node's free
+# memory where there is no cgroup), and main's GC time, with its share of the time since the previous
+# MEM| line. Flushes stdout and stderr, so the line survives an OOM kill. Returns the figures.
 function log_memory_status(label::AbstractString; include_workers::Bool = true)
     main = process_memory()
     pids, mems = include_workers ? worker_memory() : (Int[], Any[])
