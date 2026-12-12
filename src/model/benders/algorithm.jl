@@ -94,13 +94,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     results = Dict{String, Any}()
     output_mp = Dict{String, Any}()
 
-    if Eval_SPs !== nothing
-        log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
-        (S_eval, F_eval, K_eval) = scenario_dims(Eval_SPs)
-        P_eval = inputs["Full Demand scenario probabilities"]
-        P_f_eval = inputs["Full Gas price scenario probabilities"]
-        P_k_eval = inputs["Full Weather scenario probabilities"]
-    end
+    Eval_SPs === nothing || log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
 
 
 
@@ -234,15 +228,12 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         if gap <= conv_tol    
             log_detail("Convergence achieved with maximum percentage gap of $((gap) * 100)%")
             final_start = time()
-            output_mp = run_planning_model(MP, settings, risk_aversion_weight)
-            sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+            output_mp, sp_all_results = finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, risk_aversion_weight)
             all_outputs_mp[j] = output_mp
             all_outputs_sp[j] = sp_all_results
             evs[j] = expected_cost(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k)
             cvars[j] = compute_cvar(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k, VaR_Percent)
             push!(time_reg_hist, 0.0)
-            results["MP"] = output_mp
-            results["SPs"] = sp_all_results
             results["CVaR"] = cvar_estimate*scale
             results["Expected Value"] = expected_value*scale
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
@@ -261,19 +252,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
             end
             results["Sep hist"] = sep_hist
             results["Live cuts at start"] = live_cuts_at_start
-
-            # Evaluate MP sol on Eval SPs if needed
-            if Eval_SPs !== nothing
-                log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
-                outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
-                results["SPs_eval"] = outputs_sp_eval
-                θ_eval = scenario_objectives(outputs_sp_eval, S_eval, F_eval, K_eval)
-                results["CVaR_Eval"] = compute_cvar(θ_eval, P_eval, P_f_eval, P_k_eval, VaR_Percent)
-                results["Expected Value Eval"] = expected_cost(θ_eval, P_eval, P_f_eval, P_k_eval)
-            
-            end
             results["Time final"] = time() - final_start
-
             break
         else
             if mapping && gap <= settings["Mapping settings"]["Mapping gap threshold"]
@@ -417,6 +396,37 @@ function master_lower_bound(output_mp, w, scale)
     return risk_weighted_cost(output_mp["Inv_cost"]/scale, alpha_ev, output_mp["CVaR term"]/scale, w)
 end
 
+"""
+    finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w)
+
+The work both Benders loops do once a solve has converged: re-solve the master MP (at risk weight
+w, run_planning_model), then solve every subproblem in SPs at that plan with the full payload
+(hourly results included, not just what the cuts need). With evaluation subproblems Eval_SPs
+(not `nothing`), the plan is also solved on those, and their results, operating-cost CVaR and
+expected value go in `results` as "SPs_eval", "CVaR_Eval" and "Expected Value Eval" (scenario
+probabilities from inputs["Full ... scenario probabilities"]). Sets results["MP"] (the master's
+outputs) and results["SPs"] (S × F × K subproblem results) and returns both.
+"""
+function finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w)
+    output_mp = run_planning_model(MP, settings, w)
+    sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+    results["MP"] = output_mp
+    results["SPs"] = sp_all_results
+    if Eval_SPs !== nothing
+        log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
+        outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+        (S_eval, F_eval, K_eval) = scenario_dims(Eval_SPs)
+        P_eval = inputs["Full Demand scenario probabilities"]
+        P_f_eval = inputs["Full Gas price scenario probabilities"]
+        P_k_eval = inputs["Full Weather scenario probabilities"]
+        θ_eval = scenario_objectives(outputs_sp_eval, S_eval, F_eval, K_eval)
+        results["SPs_eval"] = outputs_sp_eval
+        results["CVaR_Eval"] = compute_cvar(θ_eval, P_eval, P_f_eval, P_k_eval, settings["Value-at-Risk percent"])
+        results["Expected Value Eval"] = expected_cost(θ_eval, P_eval, P_f_eval, P_k_eval)
+    end
+    return output_mp, sp_all_results
+end
+
 function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
     alpha = VaR_Percent
     if !(0.0 < alpha <= 1.0)
@@ -498,13 +508,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     F = inputs["Number of gas price scenarios"]
     K = inputs["Number of weather scenarios"]
 
-    if Eval_SPs !== nothing
-        log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
-        (S_eval, F_eval, K_eval) = scenario_dims(Eval_SPs)
-        P_eval = inputs["Full Demand scenario probabilities"]
-        P_f_eval = inputs["Full Gas price scenario probabilities"]
-        P_k_eval = inputs["Full Weather scenario probabilities"]
-    end
+    Eval_SPs === nothing || log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
 
 
     conv_tol = settings["Convergence tolerance"]
@@ -663,9 +667,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         if isapprox(maximum(gaps), 0; atol = settings["Budget convergence tolerance"]) || all(gaps .<= conv_tol)    
             log_detail("Convergence achieved with maximum percentage gap of $((maximum(gaps)) * 100)%")
             final_start = time()
-
-            output_mp = run_planning_model(MP, settings, risk_aversion_weight)
-            sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+            output_mp, sp_all_results = finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, risk_aversion_weight)
             if mapping 
                 all_outputs_mp[j] = output_mp
                 all_outputs_sp[j] = sp_all_results
@@ -680,8 +682,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             end
             results["Time MP hist"] = time_MP_hist
             results["Time SP hist"] = time_SP_hist
-            results["MP"] = output_mp
-            results["SPs"] = sp_all_results
             results["Expected Value"] = expected_value*scale
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
             results["Line expansion per iteration"] = [round.(row; digits=2) for row in line_expansion]
@@ -692,19 +692,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             results["Live cuts at start"] = live_cuts_at_start
 
             log_detail("Gaps at convergence: $(gap_hist[end])")
-            
-
-            
-
-            # Evaluate MP sol on Eval SPs if needed
-            if Eval_SPs !== nothing
-                log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
-                outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
-                results["SPs_eval"] = outputs_sp_eval
-                θ_eval = scenario_objectives(outputs_sp_eval, S_eval, F_eval, K_eval)
-                results["CVaR_Eval"] = compute_cvar(θ_eval, P_eval, P_f_eval, P_k_eval, VaR_Percent)
-                results["Expected Value Eval"] = expected_cost(θ_eval, P_eval, P_f_eval, P_k_eval)
-            end
             results["Time final"] = time() - final_start
             break
         else
