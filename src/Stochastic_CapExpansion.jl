@@ -1,21 +1,47 @@
 module Stochastic_CapExpansion
     using Revise, JuMP, Ipopt, Gurobi, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributed, DistributedArrays, Distributions
     using GLPK, Clarabel
-   function include_all_in_folder(folder_path::String)
-        files = readdir(folder_path, join=true)
-        for file in files
-            if isdir(file)
-                include_all_in_folder(file)
-            else
-                includet(file)
-            end
-        end
+    # The source files, in load order. Each is includet'd (Revise) into Main, not into this module,
+    # so every function and type lands in Main and edits to a file are picked up in a live session.
+    # A method signature is evaluated when the method is defined, so a file that defines a type other
+    # files annotate with (SubproblemSet in worker_functions.jl, CutPool in cut_pool.jl) comes before
+    # them. Otherwise the order is by folder, then alphabetical. A new file has to be added here.
+    const SOURCE_FILES = [
+        "inputs/Convert_genx.jl",
+        "inputs/Convert_inputs.jl",
+        "inputs/Load_inputs.jl",
+        "inputs/cost_construction.jl",
+        "inputs/scenario_selection.jl",
+        "model/Stochastic_expansion.jl",
+        "model/benders/worker_functions.jl",   # SubproblemSet
+        "model/benders/cut_pool.jl",           # CutPool
+        "model/benders/algorithm.jl",
+        "model/benders/master_planning.jl",
+        "model/benders/subproblem_outcomes.jl",
+        "model/mga_vectors.jl",
+        "model/sampling/gradient_bank.jl",
+        "model/sampling/gridfill_bounds.jl",
+        "model/sampling/gridfill_evaluate.jl",
+        "model/sampling/gridfill_sampler.jl",
+        "results/Export_cuts.jl",
+        "results/Memory_log.jl",
+        "results/Run_log.jl",
+        "results/Write_outcomes.jl",
+        "results/Write_results.jl",
+        "settings/load_settings.jl",
+    ]
+    for (root, _, files) in walkdir(@__DIR__), f in files
+        file = relpath(joinpath(root, f), @__DIR__)
+        endswith(f, ".jl") && file != "Stochastic_CapExpansion.jl" && !(file in SOURCE_FILES) &&
+            error("src/$file isn't in SOURCE_FILES (src/Stochastic_CapExpansion.jl), so it wouldn't be loaded; add it there.")
     end
-    cd(@__DIR__)
+    # The source files use Distributed's macros (@fetchfrom, @sync, ...) at top level in Main
+    Core.eval(Main, :(using Distributed))
     println("Loading Stochastic_CapExpansion module from: ", @__DIR__)
-    folders = ["inputs", "model", "results", "settings"]
-    for folder in folders
-        include_all_in_folder(folder)
+    # Leaves the working directory at the repository root (the parent of src/), as callers expect
+    cd(@__DIR__)
+    for file in SOURCE_FILES
+        includet(file)
     end
     cd("..")
 
