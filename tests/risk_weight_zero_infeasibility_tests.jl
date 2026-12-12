@@ -50,7 +50,7 @@ function build_case_settings(inputs_folder::String; regularization::Bool)
     return settings
 end
 
-function run_risk_zero_case(inputs::Dict, settings::Dict, SPs::Array{Model,3}; case_name::String)
+function run_risk_zero_case(inputs::Dict, settings::Dict, SPs; case_name::String)
     MP = build_planning_model(inputs, settings; risk_aversion_weight = 0.0)
     set_objective_bendersMP!(MP, "System_Weighted_CVaR", inputs, settings; obj_weight = 0.0)
 
