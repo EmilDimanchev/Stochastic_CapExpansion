@@ -84,22 +84,15 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     solve_start = time()
 
     # Initialize
-    settings["Search equilibria"] = false
     S = inputs["Number of demand scenarios"]
     F = inputs["Number of gas price scenarios"]
     K = inputs["Number of weather scenarios"]
-    G = inputs["Number of generation resources"]    
-    O =  inputs["Number of storage resources"]
-    R = G + O
-    T = inputs["Number of periods"]
-    L = inputs["Number of lines"]
 
     conv_tol = settings["Convergence tolerance"]
     capacity_mix = []
     line_expansion = []
     results = Dict{String, Any}()
     output_mp = Dict{String, Any}()
-    output_mp_unst = Dict{String, Any}()
 
     if Eval_SPs !== nothing
         log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
@@ -128,7 +121,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     expected_value = 0.0
     cvar_estimate = 0.0
     min_UB = Inf
-    unst_LB = -Inf
     # Stagnation fallback: if the LB hasn't moved for `lb_stall_limit` iterations, regularization is
     # turned off for the rest of this solve (see the regularization branch).
     mp_settings = master_settings(settings)
@@ -195,8 +187,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ 
 
         log_detail("Running economic dispatch sub-problems")
-        sp_obj_per_iter = zeros(S, F, K)
-        sp_all_results = Array{Any}(undef, S, F, K)
 
 
     
@@ -204,8 +194,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         outputs_sp = run_all_subproblems(SPs, inputs, settings, capacity_mix[j], line_expansion[j], minimal_payload=minimal_payload)
         time_sp = time() - time_sp
         push!(time_sp_hist, time_sp)
-
-        sp_all_results = outputs_sp
 
         sp_obj_per_iter = reshape([outputs_sp[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
         
@@ -358,13 +346,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
                         # solution we already have and move on; the next iteration's cuts
                         # will likely shift the level enough for it to solve cleanly again.
                         output_mp = output_mp_unst
-                    else
-                        alpha_ev_stb = output_mp["Expected alpha"]/settings["Scaling factor cost"]
-                        if risk_aversion_flag
-                            u_cvar_stb = output_mp["CVaR term"]/settings["Scaling factor cost"]
-                            risk_adjusted_LB_stb = risk_aversion_weight*alpha_ev_stb + (1-risk_aversion_weight)*u_cvar_stb
-                        else
-                        end
                     end
                     push!(time_reg_hist, time_reg)
                 end
@@ -479,15 +460,9 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     solve_start = time()
 
     # Initialize
-    settings["Search equilibria"] = false
     S = inputs["Number of demand scenarios"]
     F = inputs["Number of gas price scenarios"]
     K = inputs["Number of weather scenarios"]
-    G = inputs["Number of generation resources"]    
-    O =  inputs["Number of storage resources"]
-    R = G + O
-    T = inputs["Number of periods"]
-    L = inputs["Number of lines"]
 
     if Eval_SPs !== nothing
         log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
@@ -503,7 +478,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     line_expansion = []
     results = Dict{String, Any}()
     output_mp = Dict{String, Any}()
-    output_mp_unst = Dict{String, Any}()
 
 
     # Initializing new bound settings
@@ -582,8 +556,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ 
         # Actual sps
         log_detail("Running economic dispatch sub-problems")
-        sp_obj_per_iter = zeros(S, F, K)
-        sp_all_results = Array{Any}(undef, S, F, K)
 
 
     
@@ -591,8 +563,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         outputs_sp = run_all_subproblems(SPs, inputs, settings, capacity_mix[j], line_expansion[j], minimal_payload=minimal_payload)
         time_sp = time() - time_sp
         push!(time_SP_hist, time_sp)
-
-        sp_all_results = outputs_sp
 
         sp_obj_per_iter = reshape([outputs_sp[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
         
