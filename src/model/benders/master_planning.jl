@@ -224,8 +224,8 @@ Regularization functions
 
 =====================================#
 
-# The HiGHS options every ordinary master solve uses. The level-set and QTR solves swap the
-# optimizer out and back, and set_optimizer drops every attribute, so they restore from here.
+# The HiGHS options every ordinary master solve uses. The level-set solve swaps the optimizer out
+# and back, and set_optimizer drops every attribute, so it restores from here.
 master_highs_optimizer() = optimizer_with_attributes(HiGHS.Optimizer, "solver" => "choose", "run_crossover" => "off",
     "primal_feasibility_tolerance" => 1e-3, "optimality_tolerance" => 1e-3, "user_bound_scale" => -6)
 
@@ -412,72 +412,6 @@ function level_set_regularization(MP, UB, LB, gamma, settings)
     return output
 
 end
-
-# Quadratic trust region regularization
-# per https://www.sciencedirect.com/science/article/pii/S0377221719303617
-function qtr_regularization(MP, stab_cent_cap, stab_cent_line, gamma_qtr, settings)
-    # Sets
-    R = length(MP[:x])
-    L = length(MP[:x_line])
-    log_detail("Adding trust region constraint with gamma: $gamma_qtr")
-    if settings["Solver"] == "HiGHS"
-        set_silent(MP)
-        set_optimizer(MP, Ipopt.Optimizer)
-    end
-
-    @constraint(MP, cTrust_region, sum((MP[:x][r]-stab_cent_cap[r])^2 for r in 1:R) + sum((MP[:x_line][l]-stab_cent_line[l])^2 for l in 1:L) <= gamma_qtr)
-    
-    optimize!(MP)
-
-    if termination_status(MP) != MOI.OPTIMAL
-        #@warn("Model did not solve to optimality. Status: ", termination_status(MP))
-    end
-    if termination_status(MP) == MOI.INFEASIBLE
-        @warn("Model did not solve to optimality. Status: ", termination_status(MP))
-        compute_conflict!(MP)
-        list_of_conflicting_constraints = ConstraintRef[];
-        for (F, S) in list_of_constraint_types(MP)
-            for con in all_constraints(MP, F, S)
-                if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                    push!(list_of_conflicting_constraints, con)
-                end
-            end
-        end
-        show_conflicts(list_of_conflicting_constraints)
-        error("Model infeasible. See conflicting constraints above.")
-    end
-    
-    # Write outputs
-    output = write_outputs(MP, settings)
-
-    delete(MP,MP[:cTrust_region])
-    unregister(MP,:cTrust_region)
-    if settings["Solver"] == "HiGHS"
-        # Only HiGHS was swapped away (to Ipopt, above - HiGHS has no QCQP support), so
-        # only it needs restoring here; the Gurobi branch never left build_planning_model's
-        # optimizer instance, and unconditionally rebuilding it (the prior behavior) threw
-        # away Gurobi's warm-start state for no reason. Restore the same attributes
-        # build_planning_model uses, not a bare HiGHS.Optimizer with no attributes at all.
-        set_optimizer(MP, master_highs_optimizer())
-    end
-    return output
-end
-
-
-function set_gamma_qtr(gamma_qtr, phi, U_unst, U_prev, x_vector)
-    phi_min = 0.1
-    kappa = 0.5
-    if abs(1- (U_unst/U_prev)) < 0.01
-        phi = min(phi_min, kappa*phi)
-    end
-
-    gamma_qtr = phi^2 * norm(x_vector, 1)^2
-
-    return gamma_qtr, phi
-end
-
-
-
 
 #=====================================
 

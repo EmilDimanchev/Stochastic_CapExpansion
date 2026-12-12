@@ -114,7 +114,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     # Initializing new bound settings
     LB_hist = [-Inf]
     UB_hist = [Inf]
-    inv_cost_hist = []
     time_mp_hist = []
     time_sp_hist = []
     time_reg_hist = []
@@ -130,7 +129,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     cvar_estimate = 0.0
     min_UB = Inf
     unst_LB = -Inf
-    inv_cost_unst = 0.0
     # Stagnation fallback: if the LB hasn't moved for `lb_stall_limit` iterations, regularization is
     # turned off for the rest of this solve (see the regularization branch).
     mp_settings = master_settings(settings)
@@ -141,10 +139,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     lb_stall_count = 0
     prune_window_j = prune_window(cut_pool, solve_type)
     gamma = 0.25 # regularization parameter handed to the regularization solve
-    phi = 0.5
-    if regularization_strategy == "QTR"
-        gamma = 0.5
-    end
 
     gaps = []
     all_outputs_sp = Vector{Any}(undef, J_max)
@@ -183,9 +177,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     line_expansion_initial = output_mp["Line expansion"]
     push!(capacity_mix, capacity_mix_initial)
     push!(line_expansion, line_expansion_initial)
-    stab_cent_cap = capacity_mix_initial
-    stab_cent_line = line_expansion_initial
-    push!(inv_cost_hist, output_mp["Inv_cost"]/settings["Scaling factor cost"])
     push!(time_mp_hist, time_mp)
 
 
@@ -242,8 +233,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         end
         if UB < min_UB
             min_UB = UB
-            stab_cent_cap = capacity_mix[j]
-            stab_cent_line = line_expansion[j]
         end
         push!(UB_hist, min_UB)
         
@@ -352,7 +341,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
             else
                 LB_unst  = alpha_ev + output_mp_unst["Inv_cost"]/settings["Scaling factor cost"]
             end
-            inv_cost_unst = output_mp_unst["Inv_cost"]/settings["Scaling factor cost"]
             LB_prev = LB
             LB = max(LB, LB_unst)
             lb_stall_count = (LB - LB_prev) <= lb_stall_tol*abs(LB) ? lb_stall_count + 1 : 0
@@ -401,20 +389,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
                         #@info("Pre-reg LB: $LB_unst, Post-reg LB: $LB")
                     end
                     push!(time_reg_hist, time_reg)
-                elseif regularization_strategy == "QTR"
-                    x_vector = vcat(vec(output_mp_unst["Capacity"]), vec(output_mp_unst["Line expansion"]))
-                    gamma, phi = set_gamma_qtr(gamma, phi, inv_cost_unst, inv_cost_hist[end], x_vector)
-                    output_mp = qtr_regularization(MP, stab_cent_cap, stab_cent_line, gamma, settings)
-                    alpha_ev_stb = output_mp["Expected alpha"]/settings["Scaling factor cost"]
-                    if risk_aversion_flag
-                        u_cvar_stb = output_mp["CVaR term"]/settings["Scaling factor cost"]
-                        risk_adjusted_LB_stb = risk_aversion_weight*alpha_ev_stb + (1-risk_aversion_weight)*u_cvar_stb
-                        #LB = risk_adjusted_LB_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-                    else
-                        #LB = alpha_ev_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-                    end
-                    #@info("Pre-reg LB: $LB_unst, Post-reg LB: $LB")
-                    push!(inv_cost_hist, output_mp["Inv_cost"]/settings["Scaling factor cost"])
                 end
             else
                 output_mp = output_mp_unst
