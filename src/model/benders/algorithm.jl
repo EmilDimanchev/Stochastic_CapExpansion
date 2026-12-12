@@ -284,8 +284,10 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
             evs[j] = expected_cost(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k)
             cvars[j] = compute_cvar(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k, VaR_Percent)
             push!(time_reg_hist, 0.0)
-            results["CVaR"] = cvar_estimate*scale
-            results["Expected Value"] = expected_value*scale
+            # From the final re-solve's subproblems, so they describe the plan in results["MP"]
+            # (the re-solve can land on a different plan than the last iterate's)
+            results["CVaR"] = cvars[j]
+            results["Expected Value"] = evs[j]
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
             results["LB_hist"] = LB_hist
             results["UB_hist"] = UB_hist
@@ -751,11 +753,13 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             log_detail("Convergence achieved with maximum percentage gap of $((maximum(gaps)) * 100)%")
             final_start = time()
             output_mp, sp_all_results = finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, risk_aversion_weight)
+            θ_final = scenario_objectives(sp_all_results, S, F, K)
+            ev_final, cvar_final = expected_cost(θ_final, P, P_f, P_k), compute_cvar(θ_final, P, P_f, P_k, VaR_Percent)
             if mapping 
                 all_outputs_mp[j] = output_mp
                 all_outputs_sp[j] = sp_all_results
-                evs[j] = expected_cost(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k)
-                cvars[j] = compute_cvar(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k, VaR_Percent)
+                evs[j] = ev_final
+                cvars[j] = cvar_final
 
                 results["CVaR_hist"] = cvars[first_write:j]
                 results["Expected Value hist"] = evs[first_write:j]
@@ -765,10 +769,12 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             end
             results["Time MP hist"] = time_MP_hist
             results["Time SP hist"] = time_SP_hist
-            results["Expected Value"] = expected_value*scale
+            # From the final re-solve's subproblems, so they describe the plan in results["MP"]
+            # (the re-solve can land on a different plan than the last iterate's)
+            results["Expected Value"] = ev_final
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
             results["Line expansion per iteration"] = [round.(row; digits=2) for row in line_expansion]
-            results["CVaR"] = cvar_estimate*scale
+            results["CVaR"] = cvar_final
             results["UB_hist"] = UB_hist
             results["Gaps"] = gap_hist
             results["Sep hist"] = sep_hist
