@@ -1,3 +1,11 @@
+#==========
+
+Reads an input folder's settings.yaml, with an optional profile (settings_<profile>.yaml, e.g.
+"della") laid over it, and checks its "Master problem settings" block (nest_master_settings
+converts settings written before that block existed).
+
+==========#
+
 # Replaces the keys named in `overrides`, merging nested blocks so sibling keys are kept
 function merge_settings_profile(base::AbstractDict, overrides::AbstractDict)
     merged = copy(base)

@@ -1,7 +1,10 @@
 #============================
 
 
-Main MGA functions for running stochastic exploration with Benders and MGA, including base runs and iterative exploration with budget constraints, cut management, and result logging
+The MGA drivers. run_stochastic_exploration_risk_pareto runs the full exploration in stages
+(anchors, MGA budget, MGA vectors with budget levels and wing caps, GridFill, cut export), sharing
+its state in an ExplorationRun. run_base_mga is the one-scenario baseline: a cost-optimal solve,
+then MGA vectors under an expected-cost budget.
 
 
 ==============================#
