@@ -1,20 +1,89 @@
-## Running Instructions:
-After cloning follow these running instructions.
-Always cd into this directory. <cd Stochastic_CapExpansion>
+# Stochastic_CapExpansion
 
-# Instantiation (First Time Only):
-1. open julia - `julia --project=.`
-2. move to Pkg environment for project - `]`
-3. instantiate - `instantiate`
+Risk-averse, stochastic capacity expansion with Benders decomposition, and modelling-to-generate-
+alternatives (MGA) on top of it to sample the near-optimal space of plans.
 
-# Run case:
-1. open julia with set number of threads for shared memory parallelism- `julia --project=. -t8`
-2. include test-file - `include("experiments/MGA_Tests.jl")`
-3. run desired function in terminal - `risk_pareto_tighten_test_laptop(test_index)` with the test index of your choice is the current test function for full capability testing
+- The **master problem** chooses capacity (resources and lines) and holds the Benders cuts. Its
+  objective is investment cost plus a weighted mix of expected operating cost and its CVaR.
+- The **subproblems** dispatch each scenario (gas price × weather × demand), optionally split into
+  temporal blocks, and run in parallel on Distributed workers.
+- The **MGA driver** solves anchor plans across risk weights, then explores the space within a cost
+  budget along random capacity directions, with optional budget tightening, wing caps on
+  Inv + CVaR / Inv + EV, and GridFill sampling of the interior. It can export the cuts (HDF5) so the
+  operating cost of any plan can be estimated without new solves.
 
+The math for per-block cuts and the CVaR rows is in `docs/benders_block_cuts.pdf`.
 
-Please note that all test files must have their first lines as:
+## Setup (first time only)
 
-`include("Stochastic_CapExpansion.jl")`
+From the repository root:
 
-`using .Stochastic_CapExpansion`
+```
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+```
+
+Gurobi needs a license; on a laptop without one, set `Solver: "HiGHS"` in the settings (the
+laptop settings already do).
+
+## Running
+
+```
+julia --project=.
+julia> include("experiments/MGA_Tests.jl")
+julia> risk_pareto_tighten_test_laptop("my_run")
+```
+
+`MGA_Tests.jl` loads the code (on every worker too) and all the experiment runners. Each runner
+takes a `test_index`, a name for the run's output folders. Laptop runners read
+`inputs/Inputs_2z_7tech`; Della runners load the same folder with `load_settings(folder; profile = "della")`.
+For a quick run, lower the scenario counts before loading the inputs, keeping at least one above 1:
+
+```julia
+settings = load_settings("inputs/Inputs_2z_7tech")
+settings["Scenarios"]["Gas"]["Count"] = 1
+inputs = load_input_data("inputs/Inputs_2z_7tech", settings)
+```
+
+## Layout
+
+```
+src/                  the model; loaded by src/Stochastic_CapExpansion.jl (file list and order there)
+  inputs/             input loading, conversion of old and GenX folders, costs, scenario selection
+  model/benders/      master problem, subproblems and workers, the cut pool, the Benders loop
+  model/sampling/     GridFill: plan bank, cut-based bounds, sampling and evaluation
+  model/mga_vectors.jl  MGA directions
+  results/            results files, the outcome file (HDF5), the cut export, run and memory logs
+  settings/           settings loading and checks
+experiments/
+  MGA_Tests.jl        entry point: include this, then call a runner or check
+  mga/                the MGA drivers (risk_pareto.jl) and their settings and budget schedules
+  runs/               laptop and Della entry points
+  checks/             diagnostic checks (test_* functions) and the golden-run regression check
+tests/                unit tests
+inputs/               input folders (settings.yaml and the case CSVs)
+docs/                 notes on the method
+```
+
+## Results
+
+Each run writes one folder per solve under its results folder, and a Summary folder with one row
+per plan (`write_exploration_results!`). Results by plan, scenario and zone go in
+`Summary/outcomes_<name>.h5` (layout in `src/results/Write_outcomes.jl`). The run log prints one
+`ITER|` line per Benders iteration and one `SOLVE|` line per solve; `parse_run_log(path)`
+(`src/results/Run_log.jl`) reads them into DataFrames.
+
+## Tests
+
+Unit tests, from the repository root:
+
+```
+julia --project=. -e 'using Distributed; include("experiments/MGA_Tests.jl"); include("tests/level_set_tests.jl")'
+```
+
+The checks in `experiments/checks/` are functions: include `MGA_Tests.jl`, then call one, e.g.
+`test_cut_pool()`. Before and after a refactor, the golden run should give identical outputs:
+
+```
+julia --project=. experiments/checks/golden_run.jl <out_dir> 2> <out_dir>.log
+julia --project=. experiments/checks/golden_compare.jl <baseline_dir> <out_dir>
+```
