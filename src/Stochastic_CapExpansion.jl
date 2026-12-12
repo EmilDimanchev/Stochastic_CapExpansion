@@ -1,6 +1,6 @@
 module Stochastic_CapExpansion
-    using Revise, JuMP, Ipopt, Gurobi, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributed, DistributedArrays, Distributions
-    using GLPK, Clarabel
+    using Revise, JuMP, Gurobi, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributed, DistributedArrays, Distributions
+    using Clarabel
     # The source files, in load order. Each is includet'd (Revise) into Main, not into this module,
     # so every function and type lands in Main and edits to a file are picked up in a live session.
     # A method signature is evaluated when the method is defined, so a file that defines a type other
