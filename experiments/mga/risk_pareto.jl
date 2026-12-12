@@ -6,6 +6,11 @@ Main MGA functions for running stochastic exploration with Benders and MGA, incl
 
 ==============================#
 
+# Risk weights of the anchor solves, in solve order. Each solve warm-starts the next through the
+# shared cut pool, so the order matters; 0.0 (pure CVaR) and 1.0 (pure expected value) are the
+# extremes the Transformed budget and the wing caps are scaled by.
+const ANCHOR_RISK_WEIGHTS = [0.5, 0.4, 0.3, 0.2, 0.1, 0.6, 0.7, 0.8, 0.9, 0.0, 1.0]
+
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
 function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict, results_folder::String, summary_folder::String; budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(), mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(), sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(), cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict())
 
@@ -82,7 +87,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
 
     # Model Settings
     iterations = run_settings["MGA vectors"]
-    risk_aversion_weights = [[i for i in 0.5:-0.1:0.1]; [i for i in 0.6:0.1:0.9]; 0.0; 1.0]
+    risk_aversion_weights = ANCHOR_RISK_WEIGHTS
     risk_aversion_weight = settings["Risk aversion weight"] ### set as anchor point
     settings["Risk aversion flag"] = true
     scaling = settings["Scaling factor cost"]
@@ -128,6 +133,28 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
         fs = record_final_solve!(bank, label, out, inputs)
         sampling_method == "GridFill" && sampling_settings["Write gradients"] && write_gradient_file(folder, fs, var_names)
     end
+    # Records one converged solve `out` named `label`: its run-log entry and SOLVE| line (labelled
+    # `tag`, with `weight` or `budgets`), its results folder, its Summary rows, its outcome-file
+    # entry and its bank plan, then frees its heavy payload. The Summary gets the mapping rows
+    # (every Benders iterate) when `map_result`, else the final solve's row.
+    record_solve!(tag, label, out, archive_before; budgets = nothing, weight = nothing, map_result = mapping) = begin
+        log_run!(label, out, archive_before)
+        log_solve!(tag, label, out; budgets = budgets, weight = weight)
+        log_result_memory!(label*" output", out)
+        push!(run_labels, label)
+        push!(gaps, out["Gaps"])
+        results_destination = joinpath(results_folder, label)
+        df_cap, df_syscost, df_emissions = write_results_benders(out, inputs, settings, results_destination; budgets = budgets)
+        if map_result
+            df_cap, df_syscost, df_emissions = write_mapping_results(out, inputs, settings)
+        end
+        push!(results_cap, df_cap)
+        push!(results_syscost, df_syscost)
+        push!(results_emissions, df_emissions)
+        record_outcomes!(outcomes, label, out)
+        bank_record!(label, out, results_destination)
+        release_heavy_payload!(out)
+    end
 
     @info("=== Anchors: $(length(risk_aversion_weights)) risk weights")
     for (i, risk) in enumerate(risk_aversion_weights)
@@ -137,36 +164,15 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
         trim_cuts!(MP, cut_pool)
         archive_before = pool_size()
         output = benders_algorithm(inputs, settings, MP, SPs, case_name; Eval_SPs = Eval_SPs, mapping = mapping, risk_aversion_weight = risk, cut_pool = cut_pool, solve_type = "Anchor", mga_vector = 0)
-        log_run!(case_name, output, archive_before)
-        log_solve!("A $i/$(length(risk_aversion_weights)) w=$risk", case_name, output; weight = risk)
-        log_result_memory!(case_name*" output", output)
-        gap_cvar = output["Gaps"]
-        push!(run_labels, case_name)
-        push!(gaps, gap_cvar)
-        # Write results
-        results_destination = joinpath(results_folder, case_name)
-        df_cap, df_syscost, df_emissions = write_results_benders(output, inputs, settings, results_destination)
-        if mapping && risk >= 0.00001 # > 0 with tolerance for machine precision
-        # do not map intermediate risk = 0 solutions because they are unbounded in EV, which can distort the outputs
-            temp_df_cap, temp_df_syscost, temp_df_emissions = write_mapping_results(output, inputs, settings)
-            push!(results_cap, temp_df_cap)
-            push!(results_syscost, temp_df_syscost)
-            push!(results_emissions, temp_df_emissions)
-        else
-            push!(results_cap, df_cap)
-            push!(results_syscost, df_syscost)
-            push!(results_emissions, df_emissions)
-        end
+        # Not mapped at risk = 0 (with a tolerance for machine precision): its intermediate iterates
+        # are unbounded in EV, which would distort the Summary
+        record_solve!("A $i/$(length(risk_aversion_weights)) w=$risk", case_name, output, archive_before;
+                      weight = risk, map_result = mapping && risk >= 0.00001)
         extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling, "System CVaR" => (output["CVaR"] + output["MP"]["Inv_cost"])/scaling, "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
 
         log_detail("Risk weight $risk solution has investment cost of $(output["MP"]["Inv_cost"])")
         log_detail("Expected value system cost of " * "Risk weight $risk" * " solution: $(output["Expected Value"] + output["MP"]["Inv_cost"])")
         log_detail("Risk adjusted system cost of " * "Risk weight $risk" * " solution: $((1-risk_aversion_weight)*output["CVaR"] + risk_aversion_weight*output["Expected Value"]+ output["MP"]["Inv_cost"])")
-
-
-        record_outcomes!(outcomes, case_name, output)
-        bank_record!(case_name, output, results_destination)
-        release_heavy_payload!(output)
         log_memory_status("after $case_name (cut pool $(pool_size()) cuts, bank $(length(bank)) plans)")
     end
 
@@ -222,27 +228,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                 try
                     archive_before = pool_size()
                     output_random = mga_benders(inputs, settings, MP, SPs, budgets, run_name; Eval_SPs = Eval_SPs, mapping = mapping, cut_pool = cut_pool, solve_type = "Budget", mga_vector = iteration)
-                    log_run!(run_name, output_random, archive_before)
-                    log_solve!(mga_tag, run_name, output_random; budgets = budgets)
-                    log_result_memory!(run_name*" output", output_random)
-                    gap = output_random["Gaps"]
-                    push!(run_labels, run_name)
-                    push!(gaps, gap)
-                    results_destination = joinpath(results_folder, run_name)
-                    df_cap, df_syscost, df_emissions = write_results_benders(output_random, inputs, settings, results_destination; budgets = budgets)
-                    if mapping
-                        temp_df_cap, temp_df_syscost, temp_df_emissions = write_mapping_results(output_random, inputs, settings)
-                        push!(results_cap, temp_df_cap)
-                        push!(results_syscost, temp_df_syscost)
-                        push!(results_emissions, temp_df_emissions)
-                    else
-                        push!(results_cap, df_cap)
-                        push!(results_syscost, df_syscost)
-                        push!(results_emissions, df_emissions)
-                    end
-                    record_outcomes!(outcomes, run_name, output_random)
-                    bank_record!(run_name, output_random, results_destination)
-                    release_heavy_payload!(output_random)
+                    record_solve!(mga_tag, run_name, output_random, archive_before; budgets = budgets)
 
                     if do_cap_wings && level in cap_levels # only carry out on budgets asked for
                         schedule = cap_schedule[budget_level_val]
@@ -261,26 +247,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                                 try
                                     archive_before = pool_size()
                                     cap_output = mga_benders(inputs, settings, MP, SPs, budgets, cap_run_name; Eval_SPs = Eval_SPs, mapping = mapping, cut_pool = cut_pool, solve_type = key == "System_CVaR" ? "CVaR cap" : "EV cap", mga_vector = iteration)
-                                    log_run!(cap_run_name, cap_output, archive_before)
-                                    log_solve!("$mga_tag $(budget_abbreviation(key)) cap $cap_level/$(length(caps))", cap_run_name, cap_output; budgets = budgets)
-                                    log_result_memory!(cap_run_name*" output", cap_output)
-                                    push!(run_labels, cap_run_name)
-                                    push!(gaps, cap_output["Gaps"])
-                                    results_destination = joinpath(results_folder, cap_run_name)
-                                    df_cap, df_syscost, df_emissions = write_results_benders(cap_output, inputs, settings, results_destination; budgets = budgets)
-                                    if mapping
-                                        temp_df_cap, temp_df_syscost, temp_df_emissions = write_mapping_results(cap_output, inputs, settings)
-                                        push!(results_cap, temp_df_cap)
-                                        push!(results_syscost, temp_df_syscost)
-                                        push!(results_emissions, temp_df_emissions)
-                                    else
-                                        push!(results_cap, df_cap)
-                                        push!(results_syscost, df_syscost)
-                                        push!(results_emissions, df_emissions)
-                                    end
-                                    record_outcomes!(outcomes, cap_run_name, cap_output)
-                                    bank_record!(cap_run_name, cap_output, results_destination)
-                                    release_heavy_payload!(cap_output)
+                                    record_solve!("$mga_tag $(budget_abbreviation(key)) cap $cap_level/$(length(caps))", cap_run_name, cap_output, archive_before; budgets = budgets)
                                 catch e
                                     @warn("Cap run $cap_run_name failed, skipping remaining caps for this wing", exception = (e, catch_backtrace()))
                                     break
@@ -388,17 +355,22 @@ function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::Strin
     cut_pool = CutPool(settings)
     output = benders_algorithm(new_inputs, settings, MP, SP_one_scen, "OneScenarioLC"; Eval_SPs = SPs, cut_pool = cut_pool)
     log_solve!(tag, label, out; kwargs...) = @info(solve_line(tag, label, out; pool_size = length(cut_pool.live) + n_archived(cut_pool), kwargs...))
-    log_solve!("CostOptimal", "OneScenarioLC", output)
-    log_result_memory!("OneScenarioLC output", output)
-    gap = output["Gaps"]
-    push!(labels, "OneScenarioLC")
-    push!(gaps, gap)
-    results_destination = joinpath(results_path,"CostOptimal")
-    df_cap, df_syscost, df_emissions = write_results_benders(output, new_inputs, settings, results_destination)
-    release_heavy_payload!(output)
-    push!(results_cap, df_cap)
-    push!(results_syscost, df_syscost)
-    push!(results_emissions, df_emissions)
+    # Records one converged solve `out`: its SOLVE| line (labelled `tag`, named `solve_name`), its
+    # results in results_path/`folder` and its Summary row under `label`, then frees its heavy
+    # payload. Returns the solve's system-cost row.
+    record_solve!(tag, solve_name, label, out, folder; budgets = nothing) = begin
+        log_solve!(tag, solve_name, out; budgets = budgets)
+        log_result_memory!(solve_name*" output", out)
+        df_cap, df_syscost, df_emissions = write_results_benders(out, new_inputs, settings, joinpath(results_path, folder); budgets = budgets)
+        release_heavy_payload!(out)
+        push!(results_cap, df_cap)
+        push!(results_syscost, df_syscost)
+        push!(results_emissions, df_emissions)
+        push!(labels, label)
+        push!(gaps, out["Gaps"])
+        df_syscost
+    end
+    df_syscost = record_solve!("CostOptimal", "OneScenarioLC", "OneScenarioLC", output, "CostOptimal")
     lc_value = df_syscost[1, :EV_SystemCost]
     if budget_multiplier <= 10
         budget = (lc_value) * (budget_multiplier)
@@ -414,17 +386,7 @@ function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::Strin
     for iteration in 1:iterations
         set_objective_bendersMP!(MP, "Capacity", new_inputs, settings; set_coeffs = vectors[iteration])
         output_random = mga_benders(new_inputs, settings, MP, SP_one_scen, budgets, "Base_MGA_"*string(iteration); Eval_SPs = SPs, cut_pool = cut_pool, mga_vector = iteration)
-        log_solve!("Base MGA $iteration/$iterations", "Base_MGA_$iteration", output_random; budgets = budgets)
-        log_result_memory!("Base_MGA_"*string(iteration)*" output", output_random)
-        gap = output_random["Gaps"]
-        results_destination = joinpath(results_path,"Base_MGA_"*string(iteration))
-        df_cap, df_syscost, df_emissions = write_results_benders(output_random, new_inputs, settings, results_destination; budgets = budgets)
-        release_heavy_payload!(output_random)
-        push!(results_cap, df_cap)
-        push!(results_syscost, df_syscost)
-        push!(results_emissions, df_emissions)
-        push!(labels, "Random_"*string(iteration))
-        push!(gaps, gap)
+        record_solve!("Base MGA $iteration/$iterations", "Base_MGA_$iteration", "Random_$iteration", output_random, "Base_MGA_$iteration"; budgets = budgets)
     end
     # Off by default; uncomment for a run-level Gaps.csv: write_gaps!(gaps, labels, joinpath(results_path, "Gaps"))
     write_exploration_results!(results_cap, results_syscost, results_emissions, summary_folder, labels, string(scenario))
