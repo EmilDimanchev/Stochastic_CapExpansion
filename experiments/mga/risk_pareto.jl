@@ -51,8 +51,6 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     Eval_SPs = run_settings["Eval SPs"]
     run_log = run_settings["Run log"]
 
-    #configure_parallel_workers!(settings)
-
     # Optional per-run diagnostics (used by test_cut_trim_rules / test_cut_pool_ab): SP rounds
     # (= Benders iterations), MP solves including separation re-solves, live cuts at the first
     # MP solve, MP and separation time, and the pool size (live + archived) before/after.
@@ -315,7 +313,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
             flush_outcomes!(outcomes)
             log_memory_status("after MGA vector $iteration of $iterations (cut pool $(pool_size()) cuts, bank $(length(bank)) plans, $(sum(nrow, results_cap; init = 0)) summary rows)")
         end
-        #write_gaps!(gaps, run_labels, joinpath(results_path, "Gaps"))
+        # Off by default; uncomment for a run-level Gaps.csv: write_gaps!(gaps, run_labels, joinpath(results_folder, "Gaps"))
 
         # Sample the interior after exploration
         if sampling_method == "GridFill"
@@ -428,7 +426,7 @@ function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::Strin
         push!(labels, "Random_"*string(iteration))
         push!(gaps, gap)
     end
-    #write_gaps!(gaps, labels, joinpath(results_path, "Gaps"))
+    # Off by default; uncomment for a run-level Gaps.csv: write_gaps!(gaps, labels, joinpath(results_path, "Gaps"))
     write_exploration_results!(results_cap, results_syscost, results_emissions, summary_folder, labels, string(scenario))
     @info("=== Done in $(fmt_duration(time() - run_start)) ($(iterations + 1) solves)")
 end

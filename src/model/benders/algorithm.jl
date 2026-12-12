@@ -199,8 +199,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         sp_all_results = Array{Any}(undef, S, F, K)
 
 
-        #set_capacity_parameters!(SPs, capacity_mix[j], line_expansion[j])
-
     
         time_sp = time()
         outputs_sp = run_all_subproblems(SPs, inputs, settings, capacity_mix[j], line_expansion[j], minimal_payload=minimal_payload)
@@ -241,19 +239,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         # MARK: Convergence check
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-        # UB
-        #ub_estimate = SP_obj[j]./settings["Scaling factor cost"]
-        #push!(upper_bounds, ub_estimate)
-        
-        #gaps = (upper_bounds[j].-lower_bounds[j])./lower_bounds[j]  
-        
-        #if any(1e-6 .< gaps .< 0)
-        #    @warn("Negative gap detected; check model formulation.")
-        #end
-
-            
-        #@info("Maximum percentage gap: $(maximum(abs.(gaps)) * 100)%")
-
         gap = (min_UB - LB)/abs(LB)
         push!(gaps, gap)
         log_detail("Gap: $(gap * 100)%")
@@ -265,12 +250,10 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         end
 
 
-        #if maximum(abs.(gaps)) <= conv_tol
         if gap <= conv_tol    
             log_detail("Convergence achieved with maximum percentage gap of $((gap) * 100)%")
             final_start = time()
             output_mp = run_planning_model(MP, settings, risk_aversion_weight)
-            #set_capacity_parameters!(SPs, output_mp["Capacity"])
             sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
             all_outputs_mp[j] = output_mp
             all_outputs_sp[j] = sp_all_results
@@ -282,8 +265,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
             results["CVaR"] = cvar_estimate*settings["Scaling factor cost"]
             results["Expected Value"] = expected_value*settings["Scaling factor cost"]
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
-            #results["Upper bounds"] = upper_bounds
-            #results["Lower bounds"] = lower_bounds
             results["LB_hist"] = LB_hist
             results["UB_hist"] = UB_hist
             results["Time MP hist"] = time_mp_hist
@@ -364,7 +345,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
 
             if regularize
                 if regularization_strategy == "Level Set"
-                    log_detail("Applying level set regularization to master problem") #(gamma=$(round(gamma; digits=3)))")
+                    log_detail("Applying level set regularization to master problem")
                     time_reg = time()
                     output_mp = level_set_regularization(MP, min_UB, LB, gamma, settings)
                     time_reg = time() - time_reg
@@ -382,11 +363,8 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
                         if risk_aversion_flag
                             u_cvar_stb = output_mp["CVaR term"]/settings["Scaling factor cost"]
                             risk_adjusted_LB_stb = risk_aversion_weight*alpha_ev_stb + (1-risk_aversion_weight)*u_cvar_stb
-                            #LB = risk_adjusted_LB_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
                         else
-                            #LB = alpha_ev_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
                         end
-                        #@info("Pre-reg LB: $LB_unst, Post-reg LB: $LB")
                     end
                     push!(time_reg_hist, time_reg)
                 end
@@ -608,8 +586,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         sp_all_results = Array{Any}(undef, S, F, K)
 
 
-        #set_capacity_parameters!(SPs, capacity_mix[j])
-
     
         time_sp = time()
         outputs_sp = run_all_subproblems(SPs, inputs, settings, capacity_mix[j], line_expansion[j], minimal_payload=minimal_payload)
@@ -681,13 +657,11 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         @info(iter_line(case_name, j; gap = [t => gaps[i] for (i, t) in enumerate(budget_types)], UB = [t => min_UBs[i] for (i, t) in enumerate(budget_types)],
                         time_mp = time_mp, time_sp = time_sp, sep = sep_hist[end], live = length(cut_pool.live)))
         push!(gap_hist, deepcopy(gaps))
-        #if maximum(abs.(gaps)) <= conv_tol
         if isapprox(maximum(gaps), 0; atol = settings["Budget convergence tolerance"]) || all(gaps .<= conv_tol)    
             log_detail("Convergence achieved with maximum percentage gap of $((maximum(gaps)) * 100)%")
             final_start = time()
 
             output_mp = run_planning_model(MP, settings, risk_aversion_weight)
-            #set_capacity_parameters!(SPs, output_mp["Capacity"], output_mp["Line expansion"])
             sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
             if mapping 
                 all_outputs_mp[j] = output_mp
@@ -709,8 +683,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
             results["Line expansion per iteration"] = [round.(row; digits=2) for row in line_expansion]
             results["CVaR"] = cvar_estimate*settings["Scaling factor cost"]
-            #results["Upper bounds"] = upper_bounds
-            #results["Lower bounds"] = lower_bounds
             results["UB_hist"] = UB_hist
             results["Gaps"] = gap_hist
             results["Sep hist"] = sep_hist
@@ -724,7 +696,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             # Evaluate MP sol on Eval SPs if needed
             if Eval_SPs !== nothing
                 log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
-                #set_capacity_parameters!(Eval_SPs, output_mp["Capacity"], output_mp["Line expansion"])
                 outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
                 results["SPs_eval"] = outputs_sp_eval
                 results["CVaR_Eval"] = compute_cvar(reshape([outputs_sp_eval[s,f,k]["SP objective"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval], (S_eval, F_eval, K_eval)), P_eval, P_f_eval, P_k_eval, VaR_Percent)
@@ -740,7 +711,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
                 all_outputs_mp[j] = output_mp
 
                 if indicator_written == false
-                    #@info("Gap $(maximum(gaps)*100)% is within mapping threshold; will save iteration data and turn off regularization for feasible space mapping starting next iteration.")
                     indicator_written = true
                     first_write = j
                 end

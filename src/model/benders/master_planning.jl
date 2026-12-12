@@ -39,7 +39,6 @@ function build_planning_model(inputs, settings; risk_aversion_weight = 0.5)
     # ~~~
 
     # Sets
-    #J = length(SP_obj_list)
     S = size(P)[1] # number of demand scenarios
     F = size(P_f)[1] # number of gas price scenarios
     K = size(P_k)[1] # number of weather scenarios
@@ -119,9 +118,6 @@ end
 objective_risk_weight(MP::Model) = get(MP.ext, :objective_risk_weight, nothing)
 
 function add_risk_terms!(MP::Model, inputs, settings)
-    # Sets and flags
-    #risk_aversion_weight = #settings["Risk aversion weight"]
-
     P = inputs["Demand scenario probabilities"]
     P_f = inputs["Gas price scenario probabilities"]
     P_k = inputs["Weather scenario probabilities"]
@@ -144,7 +140,6 @@ function add_risk_terms!(MP::Model, inputs, settings)
     
     # Accounting for risk in the objective function
     @expression(MP, cvar_term, ζ + 1/Ψ*sum(P[s]*P_f[f]*P_k[k]*u[s,f,k] for s in 1:S, f in 1:F, k in 1:K))
-    #@expression(MP, risk_adjusted_sys_cost, MP[:inv_cost] + Ω*MP[:expected_alpha] + (1-Ω)*MP[:cvar_term])
 
 end
 
@@ -323,19 +318,12 @@ function level_set_regularization(MP, UB, LB, gamma, settings)
     add_level_set_row!(MP, LB + gamma*(UB-LB))
 
     if settings["Solver"] == "HiGHS"
+        # Clarabel, a true interior-point solver, for this solve only. Its objective is degenerate
+        # (Min 0 subject to the tight eObj cap), and HiGHS's IPM without crossover (the master's
+        # setting, master_highs_optimizer) has reported INFEASIBLE on it with no conflicting
+        # constraints, i.e. falsely. Turning HiGHS crossover on (with presolve off) for this solve
+        # was tried and dropped: the level set needs an interior point, not a vertex.
         set_optimizer(MP, () -> Clarabel.Optimizer())
-        #set_optimizer(MP, Ipopt.Optimizer)
-        #set_optimizer_attribute(MP, "solver", "ipm")
-        # Crossover is left off for every other solve in this algorithm (see
-        # build_planning_model), so master solves are IPM-only, non-vertex points. That's
-        # fine for a plain min-cost solve, but this level-set solve has a degenerate
-        # objective (Min 0.0) subject to a tight eObj cap, which is exactly the shape of
-        # LP HiGHS's IPM-without-crossover has been observed to spuriously report
-        # INFEASIBLE on (confirmed via compute_conflict! finding zero conflicting
-        # constraints when this happens - i.e. not a real infeasibility). Turning
-        # crossover on for just this solve gets an exact vertex/basic solution instead.
-        #set_optimizer_attribute(MP, "run_crossover", "on")
-        #set_optimizer_attribute(MP, "presolve", "off")
         set_silent(MP)
     elseif settings["Solver"] == "Gurobi"
         # Barrier, without the warm start. With LPWarmStart = 2 and a basis left by the previous
@@ -346,7 +334,6 @@ function level_set_regularization(MP, UB, LB, gamma, settings)
         # restored after the solve.
         set_gurobi_attributes!(MP, level_set_gurobi_attributes(settings))
     end
-    #unset_silent(MP)
     @objective(MP, Min, 0.0)
     log_phase("level-set solve")
     optimize!(MP)
