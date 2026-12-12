@@ -9,8 +9,307 @@ Main MGA functions for running stochastic exploration with Benders and MGA, incl
 # Risk weights of the anchor solves, in solve order. Each solve warm-starts the next through the
 # shared cut pool, so the order matters; 0.0 (pure CVaR) and 1.0 (pure expected value) are the
 # extremes the Transformed budget and the wing caps are scaled by.
-const ANCHOR_RISK_WEIGHTS = [0.5, 0.4, 0.3, 0.2, 0.1, 0.6, 0.7, 0.8, 0.9, 0.0, 1.0]
+const ANCHOR_RISK_WEIGHTS = (0.5, 0.4, 0.3, 0.2, 0.1, 0.6, 0.7, 0.8, 0.9, 0.0, 1.0)
 
+# What the stages of one exploration run share: the master and its subproblems, the cut pool
+# and plan bank every solve feeds, where results go, and the Summary rows gathered so far
+# (results_cap/results_syscost/results_emissions, one entry per solve, labelled by run_labels).
+mutable struct ExplorationRun
+    inputs::Dict
+    settings::Dict                 # resolved: holds every *_settings block
+    MP::Model
+    SPs::SubproblemSet
+    Eval_SPs                       # SubproblemSet the final solves are also evaluated on, or nothing
+    mapping::Bool                  # Summary rows for every Benders iterate, not only the final solve
+    results_folder::String
+    summary_folder::String
+    summary_name::String
+    cut_pool::CutPool              # shared by every solve on MP (seed!/separate! bring cuts back)
+    bank::Vector{FinalSolve}       # one plan per final solve, for GridFill and the cut export
+    use_bank::Bool
+    var_names                      # capacity variable names, for GridFill's gradient files
+    outcomes                       # outcome writer (src/results/Write_outcomes.jl), or nothing
+    run_log                        # vector of TRIMRUN entries, or nothing
+    results_cap::Vector{Any}
+    results_syscost::Vector{Any}
+    results_emissions::Vector{Any}
+    run_labels::Vector{Any}
+    gaps::Vector{Any}
+    run_start::Float64             # time() at the start, for the closing banner
+    n_solves::Int                  # SOLVE| lines so far
+    n_iters::Int                   # Benders iterations over those solves
+    checkpoint_time::Float64       # seconds spent on incremental Summary writes
+end
+
+# Cuts in the pool, live and archived
+pool_size(run::ExplorationRun) = length(run.cut_pool.live) + n_archived(run.cut_pool)
+
+# Optional per-run diagnostics (used by test_cut_trim_rules / test_cut_pool_ab): SP rounds
+# (= Benders iterations), MP solves including separation re-solves, live cuts at the first
+# MP solve, MP and separation time, and the pool size (live + archived) before/after.
+function log_run!(run::ExplorationRun, label, out, archive_before)
+    run.run_log === nothing && return
+    sep = out["Sep hist"]
+    entry = (label = label, iterations = length(out["Gaps"]), sp_rounds = length(out["Time SP hist"]),
+             mp_solves = length(sep) + sum(s.rounds for s in sep), live_at_start = out["Live cuts at start"],
+             mp_time = sum(out["Time MP hist"]), sep_time = sum(s.t_check for s in sep),
+             archive_before = archive_before, archive_after = pool_size(run))
+    push!(run.run_log, entry)
+    @info("TRIMRUN|$(entry.label)|iters=$(entry.iterations)|sp_rounds=$(entry.sp_rounds)|mp_solves=$(entry.mp_solves)|" *
+          "live_at_start=$(entry.live_at_start)|mp_time=$(round(entry.mp_time; digits=3))|sep_time=$(round(entry.sep_time; digits=3))|" *
+          "cuts_before=$(entry.archive_before)|archive_after=$(entry.archive_after)")
+end
+
+# One SOLVE| line per converged solve (see src/results/Run_log.jl), counted for the closing banner
+function log_solve!(run::ExplorationRun, tag, label, out; kwargs...)
+    @info(solve_line(tag, label, out; pool_size = pool_size(run), kwargs...))
+    run.n_solves += 1
+    run.n_iters += length(out["Time SP hist"])
+end
+
+log_done(run::ExplorationRun) = @info("=== Done in $(fmt_duration(time() - run.run_start)) ($(run.n_solves) solves, $(run.n_iters) iterations)")
+
+# Rewrites the Summary with every row gathered so far
+write_summary!(run::ExplorationRun) =
+    write_exploration_results!(run.results_cap, run.results_syscost, run.results_emissions, run.summary_folder,
+                               run.run_labels, run.summary_name; mapping = run.mapping)
+
+# Records one converged solve `out` named `label`: its run-log entry and SOLVE| line (labelled
+# `tag`, with `weight` or `budgets`), its results folder, its Summary rows, its outcome-file
+# entry and its bank plan, then frees its heavy payload. The Summary gets the mapping rows
+# (every Benders iterate) when `map_result`, else the final solve's row.
+function record_solve!(run::ExplorationRun, tag, label, out, archive_before; budgets = nothing, weight = nothing, map_result = run.mapping)
+    inputs, settings = run.inputs, run.settings
+    log_run!(run, label, out, archive_before)
+    log_solve!(run, tag, label, out; budgets = budgets, weight = weight)
+    log_result_memory!(label*" output", out)
+    push!(run.run_labels, label)
+    push!(run.gaps, out["Gaps"])
+    results_destination = joinpath(run.results_folder, label)
+    df_cap, df_syscost, df_emissions = write_results_benders(out, inputs, settings, results_destination; budgets = budgets)
+    if map_result
+        df_cap, df_syscost, df_emissions = write_mapping_results(out, inputs, settings)
+    end
+    push!(run.results_cap, df_cap)
+    push!(run.results_syscost, df_syscost)
+    push!(run.results_emissions, df_emissions)
+    record_outcomes!(run.outcomes, label, out)
+    if run.use_bank
+        fs = record_final_solve!(run.bank, label, out, inputs)
+        sampling_settings = settings["Sampling settings"]
+        sampling_settings["Method"] == "GridFill" && sampling_settings["Write gradients"] && write_gradient_file(results_destination, fs, run.var_names)
+    end
+    release_heavy_payload!(out)
+end
+
+# Stage 1. Solves the risk-weighted problem at each weight in `weights` (ANCHOR_RISK_WEIGHTS) and
+# returns extreme_values: for each weight w, that solve's operating CVaR, Inv + CVaR ("System CVaR")
+# and Inv + expected cost ("System Expected"), in scaled cost units. The weights 0.0 and 1.0 set the
+# MGA budget's scale.
+function run_anchors!(run::ExplorationRun, weights)
+    inputs, settings, MP = run.inputs, run.settings, run.MP
+    scaling = settings["Scaling factor cost"]
+    risk_aversion_weight = settings["Risk aversion weight"]
+    extreme_values = Dict()
+    @info("=== Anchors: $(length(weights)) risk weights")
+    for (i, risk) in enumerate(weights)
+        case_name = "Risk_Weight_"*string(risk)
+        set_objective_bendersMP!(MP, "System_Weighted_CVaR", inputs, settings; obj_weight = risk)
+        trim_cuts!(MP, run.cut_pool)
+        archive_before = pool_size(run)
+        output = benders_algorithm(inputs, settings, MP, run.SPs, case_name; Eval_SPs = run.Eval_SPs, mapping = run.mapping,
+                                   risk_aversion_weight = risk, cut_pool = run.cut_pool, solve_type = "Anchor", mga_vector = 0)
+        # Not mapped at risk = 0 (with a tolerance for machine precision): its intermediate iterates
+        # are unbounded in EV, which would distort the Summary
+        record_solve!(run, "A $i/$(length(weights)) w=$risk", case_name, output, archive_before;
+                      weight = risk, map_result = run.mapping && risk >= 0.00001)
+        extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling, "System CVaR" => (output["CVaR"] + output["MP"]["Inv_cost"])/scaling, "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
+
+        log_detail("Risk weight $risk solution has investment cost of $(output["MP"]["Inv_cost"])")
+        log_detail("Expected value system cost of " * "Risk weight $risk" * " solution: $(output["Expected Value"] + output["MP"]["Inv_cost"])")
+        log_detail("Risk adjusted system cost of " * "Risk weight $risk" * " solution: $((1-risk_aversion_weight)*output["CVaR"] + risk_aversion_weight*output["Expected Value"]+ output["MP"]["Inv_cost"])")
+        log_memory_status("after $case_name (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans)")
+    end
+    return extreme_values
+end
+
+# Stage 2. Adds the MGA budget constraint(s) to the master, scaled by the anchors' extreme_values.
+# Returns (budgets, constraint_dict, levels, cap_schedule): the budget values and constraint refs
+# by type (as add_budget_constraint_bendersMP keeps them), the Transformed budget levels each MGA
+# vector steps through loose -> tight (nothing without tightening: one solve per vector), and the
+# wing caps at each level (empty without wing caps).
+function add_mga_budget!(run::ExplorationRun, extreme_values)
+    MP = run.MP
+    budget_settings = run.settings["Budget settings"]
+    cap_settings = run.settings["Cap settings"]
+    budget_type = budget_settings["Budget type"]
+    tighten_budget = budget_settings["Tighten budget"]
+    step_size = budget_settings["Tighten step size"]
+    budgets = Dict()
+    constraint_dict = Dict()
+    levels = nothing
+    cap_schedule = Dict{Float64,Dict{String,Vector{Float64}}}()
+
+    if tighten_budget && budget_type != "Transformed"
+        error("tighten_budget=true is only supported for budget_type == \"Transformed\" (got \"$budget_type\").")
+    end
+
+    if budget_type == "Transformed"
+        transform_cvar = 1/(extreme_values[1.0]["CVaR"] - extreme_values[0.0]["CVaR"])
+        transform_sys = 1/(extreme_values[0.0]["System Expected"] - extreme_values[1.0]["System Expected"])
+        budget_val_transform = transform_cvar*extreme_values[0.0]["CVaR"] + transform_sys*extreme_values[1.0]["System Expected"] + budget_settings["Budget offset"]
+        @info("Budget value for transformed budget constraint: $budget_val_transform")
+        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, budget_val_transform, "Transformed", budgets; extreme_values = extreme_values, constraint_dict = constraint_dict)
+        if tighten_budget
+            budget_floor = compute_budget_floor(extreme_values, transform_cvar, transform_sys, budget_settings["Floor offset"])
+            levels = compute_budget_tighten_schedule(budget_val_transform, budget_floor, step_size)
+            @info("Budget tightening enabled: $(length(levels)) levels per MGA vector, from $(budget_val_transform) down to $(budget_floor) in steps of $(step_size).")
+            # Wing caps only make sense with a tightening schedule on the Transformed budget
+            if cap_settings["Cap wings"]
+                cap_schedule = compute_budget_schedule_wings(extreme_values, levels; k_ev = transform_sys, k_cvar = transform_cvar, n_max = cap_settings["Number of caps"], )
+            end
+        end
+    elseif budget_type == "Box"
+        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, extreme_values[1.0]["CVaR"], "CVaR", budgets; constraint_dict = constraint_dict)
+        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, extreme_values[0.0]["System Expected"]*budget_settings["Budget multiplier"], "System_Expected", budgets; constraint_dict = constraint_dict)
+    else
+        error("Unknown budget type: $budget_type")
+    end
+    return budgets, constraint_dict, levels, cap_schedule
+end
+
+# Stage 3. Solves MGA vector `iteration` (of `iterations`), minimizing capacity along `vector`, at
+# each budget level in `levels` (or once at the fixed budget when `levels === nothing`). At the
+# levels listed in "Cap levels" it also runs the wing caps (run_cap_wings!). A failed level ends
+# the vector: tighter levels would fail too. The Summary is rewritten after every level.
+function run_mga_vector!(run::ExplorationRun, iteration, iterations, vector, levels, budgets, constraint_dict, cap_schedule)
+    inputs, settings, MP = run.inputs, run.settings, run.MP
+    cap_levels = settings["Cap settings"]["Cap levels"]
+    set_objective_bendersMP!(MP, "Capacity", inputs, settings; set_coeffs = vector)
+    # Cuts (live + archived) accumulate freely across this vector's runs; trim the pool once per new vector.
+    trim_cuts!(MP, run.cut_pool)
+
+    tightening = levels !== nothing
+    n_levels = tightening ? length(levels) : 1
+    @info("=== MGA vector $iteration/$iterations" * (tightening ? " ($n_levels budget levels)" : ""))
+    for level in 1:n_levels
+        if tightening
+            budgets = update_budget_constraint_bendersMP!(MP, levels[level], "Transformed", budgets)
+        end
+        run_name = tightening ? "Random_$(iteration)_Budget_$(level)" : "Random_"*string(iteration)
+        mga_tag = "MGA $iteration/$iterations" * (tightening ? " L$level/$n_levels" : "")
+        try
+            archive_before = pool_size(run)
+            output_random = mga_benders(inputs, settings, MP, run.SPs, budgets, run_name; Eval_SPs = run.Eval_SPs, mapping = run.mapping,
+                                        cut_pool = run.cut_pool, solve_type = "Budget", mga_vector = iteration)
+            record_solve!(run, mga_tag, run_name, output_random, archive_before; budgets = budgets)
+            if !isempty(cap_schedule) && level in cap_levels # only carry out on budgets asked for
+                run_cap_wings!(run, iteration, level, mga_tag, cap_schedule[levels[level]], budgets, constraint_dict)
+            end
+        catch e
+            @warn("Budget too tight (or error), terminating tightening", exception = (e, catch_backtrace()))
+            break
+        end
+        # Checkpoint the summary after every budget level so a late failure does not lose the run
+        try
+            if !isempty(run.results_cap)
+                t_ckpt = @elapsed write_summary!(run)
+                run.checkpoint_time += t_ckpt
+                log_detail("Summary checkpoint after $run_name: $(round(t_ckpt; digits=3)) s ($(sum(nrow, run.results_cap)) rows), cumulative $(round(run.checkpoint_time; digits=3)) s")
+            end
+        catch e
+            @warn("Summary checkpoint failed", exception = (e, catch_backtrace()))
+        end
+    end
+    flush_outcomes!(run.outcomes)
+    log_memory_status("after MGA vector $iteration of $iterations (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans, $(sum(nrow, run.results_cap; init = 0)) summary rows)")
+end
+
+# Stage 3b. At one budget level of MGA vector `iteration`, caps each wing in `schedule` (wing type =>
+# its caps, loose -> tight) in turn and solves at every cap, then removes that wing's constraint so it
+# doesn't affect the other wing or later runs. A failed cap skips the rest of that wing.
+function run_cap_wings!(run::ExplorationRun, iteration, level, mga_tag, schedule, budgets, constraint_dict)
+    MP = run.MP
+    for key in keys(schedule) # iterates through cvar and ev wings
+        caps = schedule[key]
+        isempty(caps) && continue
+        for (cap_level, cap) in enumerate(caps) # loose -> tight
+            if !haskey(budgets, key) # first cap of this wing: add the constraint
+                budgets, constraint_dict = add_budget_constraint_bendersMP(MP, cap, key, budgets; constraint_dict = constraint_dict)
+            else
+                budgets = update_budget_constraint_bendersMP!(MP, cap, key, budgets)
+            end
+
+            cap_run_name = "Random_$(iteration)_Budget_$(level)_$(key)_Cap_$(cap_level)"
+
+            try
+                archive_before = pool_size(run)
+                cap_output = mga_benders(run.inputs, run.settings, MP, run.SPs, budgets, cap_run_name; Eval_SPs = run.Eval_SPs, mapping = run.mapping,
+                                         cut_pool = run.cut_pool, solve_type = key == "System_CVaR" ? "CVaR cap" : "EV cap", mga_vector = iteration)
+                record_solve!(run, "$mga_tag $(budget_abbreviation(key)) cap $cap_level/$(length(caps))", cap_run_name, cap_output, archive_before; budgets = budgets)
+            catch e
+                @warn("Cap run $cap_run_name failed, skipping remaining caps for this wing", exception = (e, catch_backtrace()))
+                break
+            end
+        end
+        con_ref = constraint_dict[key]
+        con_sym = Symbol(name(con_ref))
+        delete(MP, con_ref)
+        unregister(MP, con_sym)
+        delete!(budgets, key)
+        delete!(constraint_dict, key)
+    end
+end
+
+# Stage 4. Samples the interior of the explored space with GridFill and appends its rows
+# (GridFill_k, with lineage and prediction columns GF_*) to the Summary rows. The Summary is
+# rewritten after every batch with the MGA rows plus the samples solved so far. GridFill's picks
+# go in `gridfill_picks` and its cut table in `cut_store`, for the cut export.
+function run_gridfill_stage!(run::ExplorationRun, gridfill_picks, cut_store)
+    sampling_settings = run.settings["Sampling settings"]
+    @info("=== GridFill: up to $(sampling_settings["Samples"]) samples")
+    log_memory_status("before GridFill (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans)")
+    n_mga = length(run.results_cap)
+    checkpoint(c, s, e, l) = begin
+        flush_outcomes!(run.outcomes)
+        write_exploration_results!(vcat(run.results_cap[1:n_mga], c), vcat(run.results_syscost[1:n_mga], s), vcat(run.results_emissions[1:n_mga], e),
+                                   run.summary_folder, vcat(run.run_labels, l), run.summary_name; mapping = run.mapping)
+    end
+    evaluate(args...) = evaluate_gridfill_batch(args...; outcomes = run.outcomes)
+    @time rows_cap, rows_syscost, rows_emissions, gf_labels = run_gridfill_sampling!(run.bank, run.cut_pool, run.MP, run.SPs, run.inputs, run.settings, sampling_settings;
+                                                                                     checkpoint = checkpoint, evaluate = evaluate, results_folder = run.results_folder,
+                                                                                     pick_log = gridfill_picks, cut_store = cut_store)
+    append!(run.results_cap, rows_cap)
+    append!(run.results_syscost, rows_syscost)
+    append!(run.results_emissions, rows_emissions)
+    append!(run.run_labels, gf_labels)
+end
+
+# Stage 5. Writes the run's cut archive (src/results/Export_cuts.jl). Runs last, and guarded, so a
+# failed export can't affect anything the run has already written.
+function export_run_cuts(run::ExplorationRun, gridfill_picks, cut_store)
+    @info("=== Cut export")
+    try
+        log_memory_status("before cut export input (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans, $(length(gridfill_picks)) GridFill picks)")
+        # GridFill's cut store already holds every cut (and its solves' block gradients were freed)
+        export_input = build_cut_export_input(run.cut_pool, run.MP, run.bank, gridfill_picks, run.inputs, run.settings;
+                                              run_id = "$(run.summary_name) | $(run.results_folder)", cut_store = cut_store[])
+        export_cut_archive(export_input, run.summary_folder, run.settings["Cut export settings"]; file_stem = "cut_archive_$(run.summary_name)")
+        log_memory_status("after cut export")
+    catch e
+        @error("Cut export failed; the run's other results are unaffected", exception = (e, catch_backtrace()))
+    end
+end
+
+finish_outcome_file!(run::ExplorationRun) = try
+    finish_outcomes!(run.outcomes)
+catch e
+    @error("Outcome export failed; the run's other results are unaffected", exception = (e, catch_backtrace()))
+end
+
+# The full exploration: anchors (stage 1), then with "Capacity exploration" on, the MGA budget
+# (2), the MGA vectors with their budget levels and wing caps (3), GridFill (4), the Summary and
+# outcome file, and the cut export (5). Returns the MGA vectors, or nothing without exploration.
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
 function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict, results_folder::String, summary_folder::String; budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(), mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(), sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(), cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict())
 
@@ -21,11 +320,9 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     budget_settings = settings["Budget settings"]
     sampling_settings = settings["Sampling settings"]
     cap_settings = settings["Cap settings"]
-    mapping_settings = settings["Mapping settings"]
     run_settings = settings["Run settings"]
-    cut_export_settings = settings["Cut export settings"]
-    export_cuts = cut_export_settings["Export cuts"]
-    export_cuts && cut_export_config(cut_export_settings)   # a bad or missing export setting stops the run now, not at the end
+    export_cuts = settings["Cut export settings"]["Export cuts"]
+    export_cuts && cut_export_config(settings["Cut export settings"])   # a bad or missing export setting stops the run now, not at the end
     # Workers keep the settings the subproblems were built with, and only return the hourly series when
     # those settings write them (write_subproblem_results). An override here can't reach them.
     writes_scenario_time_series(settings) == built_with_time_series ||
@@ -33,17 +330,11 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
               "but the subproblems were built without that change. Set it in settings before build_all_subproblems.")
 
     budget_type = budget_settings["Budget type"]
-    budget_offset = budget_settings["Budget offset"]
-    budget_multiplier = budget_settings["Budget multiplier"]
     tighten_budget = budget_settings["Tighten budget"]
-    budget_tighten_step_size = budget_settings["Tighten step size"]
-    floor_offset = budget_settings["Floor offset"]
+    # Wing caps only apply with a tightening schedule on the Transformed budget (see add_mga_budget!)
+    do_cap_wings = cap_settings["Cap wings"] && tighten_budget && budget_type == "Transformed"
 
-    cap_wings = cap_settings["Cap wings"]
-    n_caps = cap_settings["Number of caps"]
-    cap_levels = cap_settings["Cap levels"]
-
-    mapping = mapping_settings["Mapping"]
+    mapping = settings["Mapping settings"]["Mapping"]
     if mapping
         @info("Mapping on")
         settings["Per-scenario Summary columns"] = true   # the outcome file holds final solves only, not the Benders iterates mapping records
@@ -51,279 +342,59 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     sampling_method = sampling_settings["Method"]
     sampling_method in SAMPLING_METHODS || error("Unknown sampling \"Method\" $(sampling_method); use one of $(SAMPLING_METHODS).")
 
-    vector_set = run_settings["Vector set"]
     summary_name = run_settings["Summary name"]
-    Eval_SPs = run_settings["Eval SPs"]
-    run_log = run_settings["Run log"]
-
-    # Optional per-run diagnostics (used by test_cut_trim_rules / test_cut_pool_ab): SP rounds
-    # (= Benders iterations), MP solves including separation re-solves, live cuts at the first
-    # MP solve, MP and separation time, and the pool size (live + archived) before/after.
-    log_run!(label, out, archive_before) = run_log === nothing || begin
-        sep = out["Sep hist"]
-        entry = (label = label, iterations = length(out["Gaps"]), sp_rounds = length(out["Time SP hist"]),
-                 mp_solves = length(sep) + sum(s.rounds for s in sep), live_at_start = out["Live cuts at start"],
-                 mp_time = sum(out["Time MP hist"]), sep_time = sum(s.t_check for s in sep),
-                 archive_before = archive_before, archive_after = length(cut_pool.live) + n_archived(cut_pool))
-        push!(run_log, entry)
-        @info("TRIMRUN|$(entry.label)|iters=$(entry.iterations)|sp_rounds=$(entry.sp_rounds)|mp_solves=$(entry.mp_solves)|live_at_start=$(entry.live_at_start)|mp_time=$(round(entry.mp_time; digits=3))|sep_time=$(round(entry.sep_time; digits=3))|cuts_before=$(entry.archive_before)|archive_after=$(entry.archive_after)")
-    end
-    pool_size() = length(cut_pool.live) + n_archived(cut_pool)
-    # One SOLVE| line per converged solve (see src/results/Run_log.jl), counted for the closing banner
-    run_start, n_solves, n_iters = time(), Ref(0), Ref(0)
-    log_solve!(tag, label, out; kwargs...) = begin
-        @info(solve_line(tag, label, out; pool_size = pool_size(), kwargs...))
-        n_solves[] += 1
-        n_iters[] += length(out["Time SP hist"])
-    end
-    log_done() = @info("=== Done in $(fmt_duration(time() - run_start)) ($(n_solves[]) solves, $(n_iters[]) iterations)")
-
-    # Result containers
-    results_cap = []
-    results_syscost = []
-    results_emissions = []
-    run_labels = []
-    gaps = []
-
-    # Model Settings
     iterations = run_settings["MGA vectors"]
-    risk_aversion_weights = ANCHOR_RISK_WEIGHTS
-    risk_aversion_weight = settings["Risk aversion weight"] ### set as anchor point
     settings["Risk aversion flag"] = true
-    scaling = settings["Scaling factor cost"]
-    # Create and set expected value model
-    extreme_values = Dict()
-    # initialize quantities in function memory (not subsequent if/for statements)
-    budget_val_transform = 0.0
-    transform_sys = 0.0
-    transform_cvar = 0.0
 
     @info(run_header(settings, inputs))
-    @info("RUN| Summary \"$summary_name\" | $(length(risk_aversion_weights)) anchors" *
+    @info("RUN| Summary \"$summary_name\" | $(length(ANCHOR_RISK_WEIGHTS)) anchors" *
           (run_settings["Capacity exploration"] ? ", $iterations MGA vectors ($(run_settings["Vector type"])) | $budget_type budget" *
-              (tighten_budget ? ", tightening step $budget_tighten_step_size" : "") *
-              (cap_wings && tighten_budget && budget_type == "Transformed" ? ", caps at levels $cap_levels ($n_caps per wing)" : "") : ", no MGA") *
+              (tighten_budget ? ", tightening step $(budget_settings["Tighten step size"])" : "") *
+              (do_cap_wings ? ", caps at levels $(cap_settings["Cap levels"]) ($(cap_settings["Number of caps"]) per wing)" : "") : ", no MGA") *
           " | sampling $sampling_method" * (sampling_method == "None" ? "" : " ≤ $(sampling_settings["Samples"])") *
           " | export cuts $(export_cuts ? "on" : "off")" * (mapping ? " | mapping on" : ""))
 
-    MP = build_planning_model(inputs, settings; risk_aversion_weight = risk_aversion_weight)
+    MP = build_planning_model(inputs, settings; risk_aversion_weight = settings["Risk aversion weight"])
 
-    # Shared across every risk weight / MGA direction solved against this MP, so cuts built
-    # for one problem can be brought back (seed!/separate!) when a later problem needs them.
-    cut_pool = CutPool(settings)
+    # The bank holds one FinalSolve (capacity, per-scenario op cost and capacity gradients) per
+    # final solve, for GridFill and the cut export. The converged subproblem outputs in out["SPs"]
+    # already hold these duals, so record_solve! copies them before release_heavy_payload! drops them.
+    # Results by plan, scenario and zone (src/results/Write_outcomes.jl) are recorded at every final
+    # solve and GridFill sample, next to its Summary row; the writer is nothing with "Export outcomes" off.
+    run = ExplorationRun(inputs, settings, MP, SPs, run_settings["Eval SPs"], mapping, results_folder, summary_folder, summary_name,
+                         CutPool(settings), FinalSolve[], sampling_method == "GridFill" || export_cuts, capacity_variable_names(inputs),
+                         outcome_writer(inputs, settings, summary_folder, summary_name; run_id = "$(summary_name) | $(results_folder)"),
+                         run_settings["Run log"], [], [], [], [], [], time(), 0, 0, 0.0)
 
-    # Gradient bank for the GridFill sampler: one FinalSolve (capacity, per-scenario
-    # op cost and capacity gradients) per final solve. The converged subproblem outputs in
-    # out["SPs"] already hold these duals, so this copies them before release_heavy_payload!
-    # drops them.
-    bank = FinalSolve[]
-    use_bank = sampling_method == "GridFill" || export_cuts # the cut export reads the bank too
-    gridfill_picks = GridFillPick[]
-    cut_store = Ref{Union{CutTable,Nothing}}(nothing)   # GridFill's cut table, for the cut export
-    var_names = capacity_variable_names(inputs)
-    # Results by plan, scenario and zone (src/results/Write_outcomes.jl): recorded at every final
-    # solve and GridFill sample, next to its Summary row. Nothing with "Export outcomes" off.
-    outcomes = outcome_writer(inputs, settings, summary_folder, summary_name; run_id = "$(summary_name) | $(results_folder)")
-    finish_outcome_file!() = try
-        finish_outcomes!(outcomes)
-    catch e
-        @error("Outcome export failed; the run's other results are unaffected", exception = (e, catch_backtrace()))
-    end
-    bank_record!(label, out, folder) = use_bank && begin
-        fs = record_final_solve!(bank, label, out, inputs)
-        sampling_method == "GridFill" && sampling_settings["Write gradients"] && write_gradient_file(folder, fs, var_names)
-    end
-    # Records one converged solve `out` named `label`: its run-log entry and SOLVE| line (labelled
-    # `tag`, with `weight` or `budgets`), its results folder, its Summary rows, its outcome-file
-    # entry and its bank plan, then frees its heavy payload. The Summary gets the mapping rows
-    # (every Benders iterate) when `map_result`, else the final solve's row.
-    record_solve!(tag, label, out, archive_before; budgets = nothing, weight = nothing, map_result = mapping) = begin
-        log_run!(label, out, archive_before)
-        log_solve!(tag, label, out; budgets = budgets, weight = weight)
-        log_result_memory!(label*" output", out)
-        push!(run_labels, label)
-        push!(gaps, out["Gaps"])
-        results_destination = joinpath(results_folder, label)
-        df_cap, df_syscost, df_emissions = write_results_benders(out, inputs, settings, results_destination; budgets = budgets)
-        if map_result
-            df_cap, df_syscost, df_emissions = write_mapping_results(out, inputs, settings)
-        end
-        push!(results_cap, df_cap)
-        push!(results_syscost, df_syscost)
-        push!(results_emissions, df_emissions)
-        record_outcomes!(outcomes, label, out)
-        bank_record!(label, out, results_destination)
-        release_heavy_payload!(out)
-    end
-
-    @info("=== Anchors: $(length(risk_aversion_weights)) risk weights")
-    for (i, risk) in enumerate(risk_aversion_weights)
-        # Base Runs
-        case_name = "Risk_Weight_"*string(risk)
-        set_objective_bendersMP!(MP, "System_Weighted_CVaR", inputs, settings; obj_weight = risk)
-        trim_cuts!(MP, cut_pool)
-        archive_before = pool_size()
-        output = benders_algorithm(inputs, settings, MP, SPs, case_name; Eval_SPs = Eval_SPs, mapping = mapping, risk_aversion_weight = risk, cut_pool = cut_pool, solve_type = "Anchor", mga_vector = 0)
-        # Not mapped at risk = 0 (with a tolerance for machine precision): its intermediate iterates
-        # are unbounded in EV, which would distort the Summary
-        record_solve!("A $i/$(length(risk_aversion_weights)) w=$risk", case_name, output, archive_before;
-                      weight = risk, map_result = mapping && risk >= 0.00001)
-        extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling, "System CVaR" => (output["CVaR"] + output["MP"]["Inv_cost"])/scaling, "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
-
-        log_detail("Risk weight $risk solution has investment cost of $(output["MP"]["Inv_cost"])")
-        log_detail("Expected value system cost of " * "Risk weight $risk" * " solution: $(output["Expected Value"] + output["MP"]["Inv_cost"])")
-        log_detail("Risk adjusted system cost of " * "Risk weight $risk" * " solution: $((1-risk_aversion_weight)*output["CVaR"] + risk_aversion_weight*output["Expected Value"]+ output["MP"]["Inv_cost"])")
-        log_memory_status("after $case_name (cut pool $(pool_size()) cuts, bank $(length(bank)) plans)")
-    end
+    extreme_values = run_anchors!(run, ANCHOR_RISK_WEIGHTS)
 
     export_cuts && !run_settings["Capacity exploration"] && @warn("Export cuts is on but Capacity exploration is off, so no cut archive will be written.")
-    if run_settings["Capacity exploration"]
-        checkpoint_time = 0.0 # cumulative seconds spent on incremental summary writes
-        budgets = Dict()
-        constraint_dict = Dict()
-        # Wing caps only make sense with a tightening schedule on the Transformed budget
-        do_cap_wings = cap_wings && tighten_budget && budget_type == "Transformed"
-        cap_schedule = Dict{Float64,Dict{String,Vector{Float64}}}()
-
-        if tighten_budget && budget_type != "Transformed"
-            error("tighten_budget=true is only supported for budget_type == \"Transformed\" (got \"$budget_type\").")
-        end
-
-        if budget_type == "Transformed"
-            transform_cvar = 1/(extreme_values[1.0]["CVaR"] - extreme_values[0.0]["CVaR"])
-            transform_sys = 1/(extreme_values[0.0]["System Expected"] - extreme_values[1.0]["System Expected"])
-            budget_val_transform = transform_cvar*extreme_values[0.0]["CVaR"] + transform_sys*extreme_values[1.0]["System Expected"] + budget_offset
-            @info("Budget value for transformed budget constraint: $budget_val_transform")
-            budgets, constraint_dict = add_budget_constraint_bendersMP(MP, budget_val_transform, "Transformed", budgets; extreme_values = extreme_values, constraint_dict = constraint_dict)
-            if tighten_budget
-                budget_floor = compute_budget_floor(extreme_values, transform_cvar, transform_sys, floor_offset)
-                budget_schedule = compute_budget_tighten_schedule(budget_val_transform, budget_floor, budget_tighten_step_size)
-                @info("Budget tightening enabled: $(length(budget_schedule)) levels per MGA vector, from $(budget_val_transform) down to $(budget_floor) in steps of $(budget_tighten_step_size).")
-                if do_cap_wings
-                    cap_schedule = compute_budget_schedule_wings(extreme_values, budget_schedule; k_ev = transform_sys, k_cvar = transform_cvar, n_max = n_caps, )
-                end
-            end
-        elseif budget_type == "Box"
-            budgets, constraint_dict = add_budget_constraint_bendersMP(MP, extreme_values[1.0]["CVaR"], "CVaR", budgets; constraint_dict = constraint_dict)
-            budgets, constraint_dict = add_budget_constraint_bendersMP(MP, extreme_values[0.0]["System Expected"]*budget_multiplier, "System_Expected", budgets; constraint_dict = constraint_dict)
-        else
-            error("Unknown budget type: $budget_type")
-        end
-
-        vectors = vector_set !== nothing ? vector_set : generate_weights(iterations, length(MP[:x])+length(MP[:x_line]), run_settings["Vector type"], settings)
-        for iteration in 1:iterations
-            set_objective_bendersMP!(MP, "Capacity", inputs, settings; set_coeffs = vectors[iteration])
-            # Cuts (live + archived) accumulate freely across this vector's runs; trim the pool once per new vector.
-            trim_cuts!(MP, cut_pool)
-
-            levels = tighten_budget ? budget_schedule : [budget_val_transform]
-            @info("=== MGA vector $iteration/$iterations" * (tighten_budget ? " ($(length(levels)) budget levels)" : ""))
-            local output_random
-            for (level, budget_level_val) in enumerate(levels)
-                if tighten_budget
-                    budgets = update_budget_constraint_bendersMP!(MP, budget_level_val, "Transformed", budgets)
-                end
-                run_name = tighten_budget ? "Random_$(iteration)_Budget_$(level)" : "Random_"*string(iteration)
-                mga_tag = "MGA $iteration/$iterations" * (tighten_budget ? " L$level/$(length(levels))" : "")
-                try
-                    archive_before = pool_size()
-                    output_random = mga_benders(inputs, settings, MP, SPs, budgets, run_name; Eval_SPs = Eval_SPs, mapping = mapping, cut_pool = cut_pool, solve_type = "Budget", mga_vector = iteration)
-                    record_solve!(mga_tag, run_name, output_random, archive_before; budgets = budgets)
-
-                    if do_cap_wings && level in cap_levels # only carry out on budgets asked for
-                        schedule = cap_schedule[budget_level_val]
-                        for key in keys(schedule) # iterates through cvar and ev wings
-                            caps = schedule[key]
-                            isempty(caps) && continue
-                            for (cap_level, cap) in enumerate(caps) # loose -> tight
-                                if !haskey(budgets, key) # first cap of this wing: add the constraint
-                                    budgets, constraint_dict = add_budget_constraint_bendersMP(MP, cap, key, budgets; constraint_dict = constraint_dict)
-                                else
-                                    budgets = update_budget_constraint_bendersMP!(MP, cap, key, budgets)
-                                end
-
-                                cap_run_name = "Random_$(iteration)_Budget_$(level)_$(key)_Cap_$(cap_level)"
-
-                                try
-                                    archive_before = pool_size()
-                                    cap_output = mga_benders(inputs, settings, MP, SPs, budgets, cap_run_name; Eval_SPs = Eval_SPs, mapping = mapping, cut_pool = cut_pool, solve_type = key == "System_CVaR" ? "CVaR cap" : "EV cap", mga_vector = iteration)
-                                    record_solve!("$mga_tag $(budget_abbreviation(key)) cap $cap_level/$(length(caps))", cap_run_name, cap_output, archive_before; budgets = budgets)
-                                catch e
-                                    @warn("Cap run $cap_run_name failed, skipping remaining caps for this wing", exception = (e, catch_backtrace()))
-                                    break
-                                end
-                            end
-                            # Remove this wing's constraint so it does not affect the other wing or later runs
-                            con_ref = constraint_dict[key]
-                            con_sym = Symbol(name(con_ref))
-                            delete(MP, con_ref)
-                            unregister(MP, con_sym)
-                            delete!(budgets, key)
-                            delete!(constraint_dict, key)
-                        end
-                    end
-                catch e
-                    @warn("Budget too tight (or error), terminating tightening", exception = (e, catch_backtrace()))
-                    break
-                end
-                # Checkpoint the summary after every budget level so a late failure does not lose the run
-                try
-                    if !isempty(results_cap)
-                        t_ckpt = @elapsed write_exploration_results!(results_cap, results_syscost, results_emissions, summary_folder, run_labels, summary_name; mapping = mapping)
-                        checkpoint_time += t_ckpt
-                        log_detail("Summary checkpoint after $run_name: $(round(t_ckpt; digits=3)) s ($(sum(nrow, results_cap)) rows), cumulative $(round(checkpoint_time; digits=3)) s")
-                    end
-                catch e
-                    @warn("Summary checkpoint failed", exception = (e, catch_backtrace()))
-                end
-            end
-            flush_outcomes!(outcomes)
-            log_memory_status("after MGA vector $iteration of $iterations (cut pool $(pool_size()) cuts, bank $(length(bank)) plans, $(sum(nrow, results_cap; init = 0)) summary rows)")
-        end
-        # Off by default; uncomment for a run-level Gaps.csv: write_gaps!(gaps, run_labels, joinpath(results_folder, "Gaps"))
-
-        # Sample the interior after exploration
-        if sampling_method == "GridFill"
-            @info("=== GridFill: up to $(sampling_settings["Samples"]) samples")
-            log_memory_status("before GridFill (cut pool $(pool_size()) cuts, bank $(length(bank)) plans)")
-            # GridFill_k rows carry lineage + prediction columns (GF_*). The Summary is rewritten
-            # after every batch with the MGA rows plus the samples solved so far.
-            n_mga = length(results_cap)
-            checkpoint(c, s, e, l) = begin
-                flush_outcomes!(outcomes)
-                write_exploration_results!(vcat(results_cap[1:n_mga], c), vcat(results_syscost[1:n_mga], s), vcat(results_emissions[1:n_mga], e),
-                                           summary_folder, vcat(run_labels, l), summary_name; mapping = mapping)
-            end
-            evaluate(args...) = evaluate_gridfill_batch(args...; outcomes = outcomes)
-            @time rows_cap, rows_syscost, rows_emissions, gf_labels = run_gridfill_sampling!(bank, cut_pool, MP, SPs, inputs, settings, sampling_settings; checkpoint = checkpoint, evaluate = evaluate, results_folder = results_folder, pick_log = gridfill_picks, cut_store = cut_store)
-            append!(results_cap, rows_cap)
-            append!(results_syscost, rows_syscost)
-            append!(results_emissions, rows_emissions)
-            append!(run_labels, gf_labels)
-        end
-        @info("=== Final summary write ($(length(run_labels)) runs)")
-        log_memory_status("before final summary write ($(length(run_labels)) runs)")
-        t_final = @elapsed write_exploration_results!(results_cap, results_syscost, results_emissions, summary_folder, run_labels, summary_name; mapping = mapping)
-        @info("Final summary write: $(round(t_final; digits=3)) s; total checkpoint time $(round(checkpoint_time; digits=3)) s")
-        finish_outcome_file!()
-        # Last, and guarded, so a failed export can't affect anything the run has already written
-        if export_cuts
-            @info("=== Cut export")
-            try
-                log_memory_status("before cut export input (cut pool $(pool_size()) cuts, bank $(length(bank)) plans, $(length(gridfill_picks)) GridFill picks)")
-                # GridFill's cut store already holds every cut (and its solves' block gradients were freed)
-                export_input = build_cut_export_input(cut_pool, MP, bank, gridfill_picks, inputs, settings; run_id = "$(summary_name) | $(results_folder)", cut_store = cut_store[])
-                export_cut_archive(export_input, summary_folder, cut_export_settings; file_stem = "cut_archive_$(summary_name)")
-                log_memory_status("after cut export")
-            catch e
-                @error("Cut export failed; the run's other results are unaffected", exception = (e, catch_backtrace()))
-            end
-        end
-        log_done()
-        return vectors
+    if !run_settings["Capacity exploration"]
+        finish_outcome_file!(run)
+        log_done(run)
+        return nothing
     end
-    finish_outcome_file!()
-    log_done()
+
+    budgets, constraint_dict, levels, cap_schedule = add_mga_budget!(run, extreme_values)
+    vector_set = run_settings["Vector set"]
+    vectors = vector_set !== nothing ? vector_set : generate_weights(iterations, length(MP[:x])+length(MP[:x_line]), run_settings["Vector type"], settings)
+    for iteration in 1:iterations
+        run_mga_vector!(run, iteration, iterations, vectors[iteration], levels, budgets, constraint_dict, cap_schedule)
+    end
+    # Off by default; uncomment for a run-level Gaps.csv: write_gaps!(run.gaps, run.run_labels, joinpath(results_folder, "Gaps"))
+
+    gridfill_picks = GridFillPick[]
+    cut_store = Ref{Union{CutTable,Nothing}}(nothing)   # GridFill's cut table, for the cut export
+    sampling_method == "GridFill" && run_gridfill_stage!(run, gridfill_picks, cut_store)
+
+    @info("=== Final summary write ($(length(run.run_labels)) runs)")
+    log_memory_status("before final summary write ($(length(run.run_labels)) runs)")
+    t_final = @elapsed write_summary!(run)
+    @info("Final summary write: $(round(t_final; digits=3)) s; total checkpoint time $(round(run.checkpoint_time; digits=3)) s")
+    finish_outcome_file!(run)
+    export_cuts && export_run_cuts(run, gridfill_picks, cut_store)
+    log_done(run)
+    return vectors
 end
 
 function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::String, summary_folder::String; budget_multiplier::Float64 = 1.1, vector_set::Union{AbstractVector, Nothing} = nothing, scenario::Int = -1)
