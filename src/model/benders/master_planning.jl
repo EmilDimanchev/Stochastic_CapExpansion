@@ -484,82 +484,78 @@ end
 
 
 
+# Budget type => the constraint add_budget_constraint_bendersMP adds for it: its name in MP, whether
+# it needs the CVaR terms (add_risk_terms!), and its left-hand side `lhs(MP, p)`, a cost expression
+# of MP (in units of settings["Scaling factor cost"]). p holds the budget's parameters: w, the risk
+# weight of "System_Weighted_CVaR", and transform_sys / transform_cvar, the "Transformed" weights.
+#   Investment            inv                       System_Expected       inv + E[α]
+#   Expected              E[α]                      System_CVaR           inv + CVaR term
+#   CVaR                  CVaR term                 System_Weighted_CVaR  inv + w·E[α] + (1 - w)·CVaR term
+#   Transformed           transform_sys·(inv + E[α]) + transform_cvar·CVaR term
+# E[α] is the expected cut estimate of operating cost (expected_alpha), inv the investment cost.
+const BUDGET_CONSTRAINTS = Dict(
+    "Investment"           => (name = :c_budget_inv,         needs_risk_terms = false, lhs = (MP, p) -> MP[:inv_cost]),
+    "Expected"             => (name = :c_budget_exp,         needs_risk_terms = false, lhs = (MP, p) -> MP[:expected_alpha]),
+    "CVaR"                 => (name = :c_budget_cvar,        needs_risk_terms = true,  lhs = (MP, p) -> MP[:cvar_term]),
+    "System_CVaR"          => (name = :c_budget_inv_cvar,    needs_risk_terms = true,  lhs = (MP, p) -> MP[:inv_cost] + MP[:cvar_term]),
+    "System_Expected"      => (name = :c_budget_sys_exp,     needs_risk_terms = false, lhs = (MP, p) -> MP[:exp_sys_cost]),
+    "System_Weighted_CVaR" => (name = :c_budget_sys_cvar,    needs_risk_terms = true,  lhs = (MP, p) -> MP[:inv_cost] + (p.w)*MP[:expected_alpha] + (1-p.w)*MP[:cvar_term]),
+    "Transformed"          => (name = :c_budget_transformed, needs_risk_terms = true,  lhs = (MP, p) -> p.transform_sys*(MP[:exp_sys_cost]) + p.transform_cvar*(MP[:cvar_term])),
+)
+
+const BUDGET_TYPE_LIST = "'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'"
+
+budget_constraint(budget_type::String) = get(BUDGET_CONSTRAINTS, budget_type) do
+    error("Unsupported budget type $(repr(budget_type)). Please choose from $BUDGET_TYPE_LIST.")
+end
+
+"""
+    add_budget_constraint_bendersMP(model, budget, budget_type, existing_budgets; risk_aversion, extreme_values, constraint_dict)
+
+Adds the budget constraint lhs <= budget for `budget_type` to the master `model` (BUDGET_CONSTRAINTS
+gives its name and left-hand side) and records it: existing_budgets[budget_type] is the right-hand side
+(for "Transformed", a Dict with "budget", "transform_cvar" and "transform_sys"), constraint_dict[budget_type]
+the ConstraintRef. `risk_aversion` is w for "System_Weighted_CVaR" (in [0, 1]). For "Transformed",
+`extreme_values` holds the anchors' costs (risk weight => Dict with "CVaR" and "System Expected"), and
+the weights normalize each axis by the spread between the w = 1 and w = 0 anchors:
+transform_cvar = 1 / (CVaR(w=1) - CVaR(w=0)), transform_sys = 1 / (SysEV(w=0) - SysEV(w=1)).
+Types that need the CVaR terms error if the master doesn't have them. Returns (existing_budgets, constraint_dict).
+"""
 function add_budget_constraint_bendersMP(model::Model, budget::Float64, budget_type::String, existing_budgets::Dict; risk_aversion::Float64 = -1.0, extreme_values::Dict = Dict(), constraint_dict::Dict = Dict())
-    budget_added = Symbol[]
-    if budget_type == "Investment"
-        new_budget = @constraint(model, c_budget_inv, model[:inv_cost] <= budget)
-        push!(budget_added, :c_budget_inv)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "Expected"
-        new_budget = @constraint(model, c_budget_exp, model[:expected_alpha] <= budget)
-        push!(budget_added, :c_budget_exp)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "CVaR"
-        if !haskey(model, :u) || !haskey(model, :cvar_term)
-            log_detail("Initializing risk terms for Weighted CVaR objective.")
-            add_risk_terms!(model, inputs, settings)
-        end
-        new_budget = @constraint(model, c_budget_cvar, model[:cvar_term] <= budget)
-        push!(budget_added, :c_budget_cvar)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "System_CVaR"
-        haskey(model, :cvar_term) || error("Cannot run System_CVaR budget constraint without risk terms. Please initialize risk terms first.")
-        new_budget = @constraint(model, c_budget_inv_cvar, model[:inv_cost] + model[:cvar_term] <= budget)
-        push!(budget_added, :c_budget_inv_cvar)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "System_Expected"
-        new_budget = @constraint(model, c_budget_sys_exp, model[:exp_sys_cost] <= budget)
-        push!(budget_added, :c_budget_sys_exp)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "System_Weighted_CVaR"
-        if risk_aversion < 0 || risk_aversion > 1
-            error("For System_CVaR budget constraint, please provide a valid risk aversion weight between 0 and 1.")
-        end
-        if !haskey(model, :u) || !haskey(model, :cvar_term)
-            log_detail("Initializing risk terms for Weighted CVaR objective.")
-            add_risk_terms!(model, inputs, settings)
-        end
-        new_budget = @constraint(model, c_budget_sys_cvar, model[:inv_cost] + (risk_aversion)*model[:expected_alpha] + (1-risk_aversion)*model[:cvar_term]<= budget)
-        push!(budget_added, :c_budget_sys_cvar)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "Transformed"
-        if !haskey(model, :u) || !haskey(model, :cvar_term)
-            error("Cannot run Transformed budget constraint without risk terms. Please initialize risk terms first.")
-        end
+    spec = budget_constraint(budget_type)
+    if budget_type == "System_Weighted_CVaR" && (risk_aversion < 0 || risk_aversion > 1)
+        error("For System_Weighted_CVaR budget constraint, please provide a valid risk aversion weight between 0 and 1.")
+    end
+    if spec.needs_risk_terms && (!haskey(model, :u) || !haskey(model, :cvar_term))
+        error("Cannot run $budget_type budget constraint without risk terms. Please initialize risk terms first.")
+    end
+    haskey(model, spec.name) && error("The master already has a $budget_type budget constraint ($(spec.name)); change it with update_budget_constraint_bendersMP!.")
+
+    params = (w = risk_aversion, transform_sys = NaN, transform_cvar = NaN)
+    if budget_type == "Transformed"
         transform_cvar = 1/(extreme_values[1.0]["CVaR"] - extreme_values[0.0]["CVaR"])
         transform_sys = 1/(extreme_values[0.0]["System Expected"] - extreme_values[1.0]["System Expected"])
-        new_budget = @constraint(model, c_budget_transformed, transform_sys*(model[:exp_sys_cost]) + transform_cvar*(model[:cvar_term]) <= budget)
-        push!(budget_added, :c_budget_transformed)
-        tranformed_dict = Dict("budget" => budget, "transform_cvar" => transform_cvar, "transform_sys" => transform_sys)
-        existing_budgets[budget_type] = tranformed_dict
-        constraint_dict[budget_type] = new_budget
+        params = (w = risk_aversion, transform_sys = transform_sys, transform_cvar = transform_cvar)
+        existing_budgets[budget_type] = Dict("budget" => budget, "transform_cvar" => transform_cvar, "transform_sys" => transform_sys)
     else
-        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'.")
+        existing_budgets[budget_type] = budget
     end
+    new_budget = @constraint(model, spec.lhs(model, params) <= budget, base_name = string(spec.name))
+    model[spec.name] = new_budget
+    constraint_dict[budget_type] = new_budget
 
-    log_detail("Added budget constraint: $(model[budget_added[1]])")
+    log_detail("Added budget constraint: $(model[spec.name])")
     return existing_budgets, constraint_dict
 end
 
+# Sets the right-hand side of the master's `budget_type` budget constraint to new_budget, and records it
+# in existing_budgets (for "Transformed", in its "budget" entry).
 function update_budget_constraint_bendersMP!(model::Model, new_budget::Float64, budget_type::String, existing_budgets::Dict)
+    set_normalized_rhs(model[budget_constraint(budget_type).name], new_budget)
     if budget_type == "Transformed"
-        set_normalized_rhs(model[:c_budget_transformed], new_budget)
         existing_budgets["Transformed"]["budget"] = new_budget
-    elseif budget_type in ("Investment", "Expected", "CVaR", "System_CVaR", "System_Expected")
-        con_sym = Dict("Investment" => :c_budget_inv, "Expected" => :c_budget_exp, "CVaR" => :c_budget_cvar, "System_CVaR" => :c_budget_inv_cvar, "System_Expected" => :c_budget_sys_exp)[budget_type]
-        set_normalized_rhs(model[con_sym], new_budget)
-        existing_budgets[budget_type] = new_budget
-    elseif budget_type == "System_Weighted_CVaR"
-        set_normalized_rhs(model[:c_budget_sys_cvar], new_budget)
-        existing_budgets[budget_type] = new_budget
     else
-        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'.")
+        existing_budgets[budget_type] = new_budget
     end
     log_detail("Updated budget constraint ($budget_type) RHS to: $new_budget")
     return existing_budgets
