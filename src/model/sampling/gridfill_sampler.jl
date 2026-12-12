@@ -39,7 +39,7 @@ const GRIDFILL_TUNING = (
     triples_per_aim = 8000,   # random parent triples tested per aim point
     max_weight = 0.95,        # drop blends that are almost a copy of one parent
     reaim_pool = 300,         # most novel valid blends per cell that get re-aimed
-    reaim_iters = 3,          # aim' += aim − predicted midpoint, this many times
+    reaim_iters = 3,          # aim' += aim − predicted position, this many times
     prune_blends = 2000,      # random parent blends used (with the solved points) to pick the cuts that matter
 )
 
@@ -51,7 +51,10 @@ struct GridFillAnchors
     V_R::Float64
 end
 
+# The cost coordinates' scale, from the EV-optimal (Risk_Weight_1.0) and CVaR-optimal (Risk_Weight_0.0)
+# anchors among the solves. Errors if either is missing or if the anchors don't span both axes.
 function gridfill_anchors(solves::AbstractVector, α::Real)
+    # The solve named `name`, or an error if there is none
     find(name) = (i = findfirst(fs -> fs.name == name, solves); i === nothing ? error("GridFill needs anchor $name among the solved points.") : solves[i])
     E, R = find("Risk_Weight_1.0"), find("Risk_Weight_0.0")
     a = GridFillAnchors(E.inv_cost + solve_ev(E), R.inv_cost + solve_ev(R), E.inv_cost + solve_cvar(E, α), R.inv_cost + solve_cvar(R, α))
@@ -59,6 +62,7 @@ function gridfill_anchors(solves::AbstractVector, α::Real)
     return a
 end
 
+# Normalized costs: ĉ = 0 at the EV-optimal anchor and 1 at the CVaR-optimal one; v̂ the reverse
 c_hat(a::GridFillAnchors, C) = (C .- a.C_E) ./ (a.C_R - a.C_E)
 v_hat(a::GridFillAnchors, V) = (V .- a.V_R) ./ (a.V_E - a.V_R)
 
@@ -67,8 +71,10 @@ cost_coords(solves::AbstractVector, a::GridFillAnchors, α::Real) =
     hcat(c_hat(a, [fs.inv_cost + solve_ev(fs) for fs in solves]), v_hat(a, [fs.inv_cost + solve_cvar(fs, α) for fs in solves]))
 
 #---- Grid ---------------------------------------------------------------------------------
+# The grid cell (i, j) holding cost point k = (ĉ, v̂): cell (i, j) spans [i·g, (i+1)·g) × [j·g, (j+1)·g)
 cell_of(k::AbstractVector, g::Real) = (floor(Int, k[1] / g), floor(Int, k[2] / g))
 
+# Cell => number of the points (rows of K, n × 2 (ĉ, v̂)) in it
 function cell_counts(K::AbstractMatrix, g::Real)
     counts = Dict{Tuple{Int,Int}, Int}()
     for k in eachrow(K)
@@ -97,6 +103,7 @@ function grid_cells(sweep::AbstractMatrix, g::Real, δcap::Real)
 end
 
 #---- 2-D hull (report unreachable cells) -------------------------------------------------
+# z of the cross product (a − o) × (b − o): positive when o → a → b turns counter-clockwise
 cross2(o, a, b) = (a[1] - o[1]) * (b[2] - o[2]) - (a[2] - o[2]) * (b[1] - o[1])
 
 # Counter-clockwise convex hull of the rows of K (Andrew's monotone chain)
@@ -115,6 +122,7 @@ function convex_hull_2d(K::AbstractMatrix)
     return vcat(lower[1:end-1], upper[1:end-1])
 end
 
+# Whether point t is inside (or on) the counter-clockwise hull; false for a hull of under 3 points
 in_hull(hull, t) = length(hull) >= 3 && all(cross2(hull[i], hull[mod1(i + 1, length(hull))], t) >= -1e-12 for i in eachindex(hull))
 
 # Distance from t to the nearest hull edge (positive inside) and whether that edge is on the
@@ -130,6 +138,7 @@ function hull_nearest_edge(hull, t)
     return (depth = depth, lower = lower)
 end
 
+# Centre (ĉ, v̂) of grid cell `cell`
 cell_centre(cell, g::Real) = ((cell[1] + 0.5) * g, (cell[2] + 0.5) * g)
 
 # Cells whose centre is inside the hull but less than `margin` cells from its lower chain
@@ -155,6 +164,7 @@ function barycentric(K::AbstractMatrix, tri::AbstractMatrix{Int}, t::AbstractMat
     return W
 end
 
+# Per row of W (m × 3 blend weights): finite, non-negative and no parent above max_weight
 valid_weights(W::AbstractMatrix, max_weight::Real) = [all(isfinite, w) && all(>=(0), w) && maximum(w) < max_weight for w in eachrow(W)]
 
 #---- Context shipped to the candidate tasks ----------------------------------------------
@@ -185,7 +195,8 @@ function aim_fractions(f)
     return (ev = Float64(vals[1]), cvar = Float64(vals[2]))
 end
 
-function GridFillContext(solves::AbstractVector, cuts::CutBank, anchors::GridFillAnchors, α::Real, g::Real; aim_frac = GRIDFILL_DEFAULT_AIM_FRAC, aim_margin::Real = GRIDFILL_DEFAULT_AIM_MARGIN)
+function GridFillContext(solves::AbstractVector, cuts::CutBank, anchors::GridFillAnchors, α::Real, g::Real;
+        aim_frac = GRIDFILL_DEFAULT_AIM_FRAC, aim_margin::Real = GRIDFILL_DEFAULT_AIM_MARGIN)
     0 <= aim_margin < 1 - GRIDFILL_AIM_LOW || error("GridFill \"Aim margin\" must be in [0, $(1 - GRIDFILL_AIM_LOW)), got $aim_margin.")
     X = reduce(vcat, [fs.x' for fs in solves])
     K = cost_coords(solves, anchors, α)
@@ -238,7 +249,7 @@ function nearest_distance(Y::AbstractMatrix, Ref::AbstractMatrix, scale::Abstrac
 end
 
 #---- Step 2: candidates for one cell ------------------------------------------------------
-# status: :ok, :aim_missed (blends exist but no midpoint landed in the cell),
+# status: :ok, :aim_missed (blends exist but no predicted position landed in the cell),
 # :no_blend (no valid triangle around any aim, inside the parents' cost hull) or
 # :outside_hull (cell centre outside the hull of the solved cost points: not fillable by blending).
 struct GridFillCellResult
@@ -248,24 +259,33 @@ struct GridFillCellResult
     W::Matrix{Float64}          # m × 3 weights
     aim::Matrix{Float64}        # m × 2 aim points (ĉ, v̂)
     X::Matrix{Float64}          # m × d blended capacities
-    pred::Matrix{Float64}       # m × 2 predicted midpoint position
+    pred::Matrix{Float64}       # m × 2 predicted position (ĉ, v̂), see predicted_position
     bracket::NamedTuple         # m-vectors: inv, ub/lb/mid for EV and CVaR
     novelty::Vector{Float64}    # range-scaled distance to the nearest solved point
     n_valid::Int                # valid blends drawn for the cell before the novelty pre-screen (sizes the largest temporaries)
 end
 
+# A cell result with no candidates and the given status (d capacities)
 function empty_cell_result(cell, status, d; n_valid::Int = 0)
     br = (inv = Float64[], ub_ev = Float64[], lb_ev = Float64[], mid_ev = Float64[], ub_cvar = Float64[], lb_cvar = Float64[], mid_cvar = Float64[])
     return GridFillCellResult(cell, status, zeros(Int, 0, 3), zeros(0, 3), zeros(0, 2), zeros(0, d), zeros(0, 2), br, Float64[], n_valid)
 end
 
+# The bracket (a NamedTuple of m-vectors) restricted to the rows idx
 subset_bracket(br, idx) = map(v -> v[idx], br)
 
+# Up to n_keep candidate blends for one cell, as a GridFillCellResult: blends of 3 solved parents
+# whose predicted position lands in the cell, most novel first. Draws aims in the cell, the parent
+# triples whose cost triangle holds each aim, keeps the most novel, re-aims them so their predicted
+# position (not the raw blend's) meets the aim, and keeps those that land. The RNG is seeded by
+# (seed, cell, round rnd), so the result doesn't depend on which worker runs it.
 function cell_candidates(ctx::GridFillContext, cell::Tuple{Int,Int}, tuning, n_keep::Int, seed::Integer, rnd::Integer)
     rng = Xoshiro(hash((seed, cell[1], cell[2], rnd)))
     g, n, d = ctx.g, size(ctx.X, 1), size(ctx.X, 2)
     tris, aims = Matrix{Int}[], Matrix{Float64}[]
     for _ in 1:tuning.aims_per_cell
+        # A uniform point in the cell's box from GRIDFILL_AIM_LOW to 1 − aim_margin of its width on
+        # each axis (cell corner + fraction, times g), then random parent triples tested against it
         aim = (collect(cell) .+ GRIDFILL_AIM_LOW .+ (1 - ctx.aim_margin - GRIDFILL_AIM_LOW) .* rand(rng, 2)) .* g
         tri = rand(rng, 1:n, tuning.triples_per_aim, 3)
         A = repeat(aim', size(tri, 1))
@@ -320,6 +340,8 @@ const GRIDFILL_WORKER_CTX = Ref{Any}(nothing)
 with_cuts(ctx::GridFillContext, cuts::CutBank) =
     GridFillContext((f === :cuts ? cuts : getfield(ctx, f) for f in fieldnames(GridFillContext))...)
 
+# Worker side of one round: store the context (with the shared cut bank mapped in), clear it, and
+# compute the candidates of this worker's cells
 _set_gridfill_ctx!(ctx, shared::SharedCutBank) = (GRIDFILL_WORKER_CTX[] = with_cuts(ctx, local_cut_bank(shared)); nothing)
 _clear_gridfill_ctx!() = (GRIDFILL_WORKER_CTX[] = nothing; nothing)
 _gridfill_cells_on_worker(cells, tuning, n_keep, seed, rnd) = [cell_candidates(GRIDFILL_WORKER_CTX[], c, tuning, n_keep, seed, rnd) for c in cells]
@@ -378,6 +400,7 @@ GridFillCellState() = GridFillCellState(Dict{Tuple{Int,Int},Int}(), Dict{Tuple{I
                                         Dict{Tuple{Int,Int},Int}(), Set{Tuple{Int,Int}}(), Set{Tuple{Int,Int}}())
 
 is_exhausted(st::GridFillCellState, cell) = haskey(st.exhausted, cell)
+# The cells exhausted for `reason` (:outside_hull or :missed), sorted
 exhausted_cells(st::GridFillCellState, reason::Symbol) = sort([c for (c, r) in st.exhausted if r == reason])
 
 # Returns the attempt number (1, 2, ...) for this cell
@@ -421,6 +444,7 @@ function label_unreached_cells(st::GridFillCellState, counts::AbstractDict, hull
     return (frontier = sort(frontier), out_of_reach = sort(out_of_reach))
 end
 
+# Exhausts every cell whose candidate result says it lies outside the parents' cost hull
 function mark_outside_hull!(st::GridFillCellState, results::AbstractVector)
     for r in results
         r.status == :outside_hull && (st.exhausted[r.cell] = :outside_hull)

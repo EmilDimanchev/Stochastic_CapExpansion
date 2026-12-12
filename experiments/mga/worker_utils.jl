@@ -38,7 +38,7 @@ function configure_parallel_workers!(settings::Dict)
                 include(joinpath($project_root, "src", "Stochastic_CapExpansion.jl"))
             end
             using .Stochastic_CapExpansion
-            using Revise, JuMP, Ipopt, Gurobi, HiGHS, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributions
+            using Revise, JuMP, Gurobi, HiGHS, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributions
             # One BLAS thread per worker: the workers already outnumber the cores, so a BLAS pool
             # in each one only adds threads that spin while waiting (seen as system CPU time).
             LinearAlgebra.BLAS.set_num_threads(1)

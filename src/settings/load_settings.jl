@@ -1,3 +1,11 @@
+#==========
+
+Reads an input folder's settings.yaml, with an optional profile (settings_<profile>.yaml, e.g.
+"della") laid over it, and checks its "Master problem settings" block (nest_master_settings
+converts settings written before that block existed).
+
+==========#
+
 # Replaces the keys named in `overrides`, merging nested blocks so sibling keys are kept
 function merge_settings_profile(base::AbstractDict, overrides::AbstractDict)
     merged = copy(base)
@@ -42,7 +50,7 @@ end
 
 const MASTER_SETTINGS = "Master problem settings"
 const MASTER_SETTINGS_KEYS = ("Threads", "Regularization flag", "Regularization strategy", "LB stall limit", "LB stall tolerance")
-const REGULARIZATION_STRATEGIES = ("Level Set", "QTR")
+const REGULARIZATION_STRATEGIES = ("Level Set",)
 
 # Top-level keys that moved into the block (old name => name in the block)
 const MOVED_TO_MASTER_SETTINGS = Dict(
@@ -68,6 +76,7 @@ function check_master_settings(settings::AbstractDict)
     missing_keys = String[k for k in MASTER_SETTINGS_KEYS if !haskey(block, k)]
     unknown = String[k for k in keys(block) if !(k in MASTER_SETTINGS_KEYS)]
     isempty(missing_keys) && isempty(unknown) || error("\"$MASTER_SETTINGS\": missing $(missing_keys), unknown $(unknown). Valid keys: $(collect(MASTER_SETTINGS_KEYS)).")
+    block["Regularization strategy"] == "QTR" && error("\"$MASTER_SETTINGS\" → \"Regularization strategy\": \"QTR\" (quadratic trust region) has been removed; use \"Level Set\".")
     block["Regularization strategy"] in REGULARIZATION_STRATEGIES || error("\"$MASTER_SETTINGS\" → \"Regularization strategy\" must be one of $(REGULARIZATION_STRATEGIES), got $(repr(block["Regularization strategy"])).")
     return nothing
 end

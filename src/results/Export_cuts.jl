@@ -156,6 +156,7 @@ end
 
 const CUT_DISTILLATIONS = ("cuts", "planes")
 
+# The "Distillation" setting as a String, or an error naming the valid ones
 cut_distillation(method) = method in CUT_DISTILLATIONS ? String(method) :
     error("Cut export settings: Distillation is \"$method\"; it must be one of $(join(CUT_DISTILLATIONS, ", ")).")
 
@@ -375,12 +376,15 @@ end
 # Pruning context for one budget step: built once per process (main, or each worker)
 prune_context(X, cfg, step, seed, xscale) = (sets = export_blend_sets(X, cfg, step.density, seed), cfg = cfg, step = step, xscale = xscale)
 
+# Prunes group g's cuts (intercepts alpha, gradients beta) against the context's blend sets
 prune_group_task(ctx, g, (alpha, beta)) = prune_group(alpha, beta, ctx.sets.probes, ctx.sets.held_out_sets, ctx.sets.test_blends, ctx.xscale,
                                                       ctx.step.near_active_tol, ctx.step.gap_tol, ctx.cfg.duplicate_tol, ctx.cfg.clean_rounds)
 
 # Prune every group for one budget step, on the workers when there are any. Identical results
 # either way: each group runs the same code on the same (rebuilt) blend sets.
-function prune_all_groups(table::CutTable, X::AbstractMatrix, cfg, step, seed::Integer, xscale::AbstractVector; parallel::Bool = cut_export_parallel_default())
+function prune_all_groups(table::CutTable, X::AbstractMatrix, cfg, step, seed::Integer,
+        xscale::AbstractVector;
+        parallel::Bool = cut_export_parallel_default())
     results = map_cut_groups(prune_context, (X, cfg, step, seed, xscale), prune_group_task, length(table.alpha),
                              g -> (table.alpha[g], table.beta[g]); parallel = parallel)
     return summarize_pruning(results, step.gap_tol)
@@ -393,8 +397,10 @@ end
 # as in run_candidate_stage, so nothing stays on the workers.
 const CUT_EXPORT_WORKER_CTX = Ref{Any}(nothing)
 
+# Run the export's per-group work on the workers whenever there are any
 cut_export_parallel_default() = nworkers() > 0 && workers() != [myid()]
 
+# Worker side of map_cut_groups: build and store the context, clear it, and run one group on it
 _set_cut_export_ctx!(build, args) = (CUT_EXPORT_WORKER_CTX[] = build(args...); nothing)
 _clear_cut_export_ctx!() = (CUT_EXPORT_WORKER_CTX[] = nothing; nothing)
 _cut_export_group_on_worker(work, g, data) = work(CUT_EXPORT_WORKER_CTX[], g, data)
@@ -855,6 +861,7 @@ function pick_floors(table::CutTable, input::CutExportInput)
     return (ev = ev, cvar = cvar)
 end
 
+# The max and mean of rel_diff over paired values; (0, 0) for none
 max_mean_rel(a, b) = isempty(a) ? (0.0, 0.0) : (maximum(rel_diff.(a, b)), mean(rel_diff.(a, b)))
 
 # Step 3 of the spec. Reads the written file back, so it checks what the dashboard will load.

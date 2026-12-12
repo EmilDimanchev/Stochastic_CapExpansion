@@ -20,8 +20,8 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
     end
 
     @testset "Base settings files set it" begin
-        for folder in ("Inputs_2z_7tech", "Inputs_16z_GenX")
-            @test load_settings(joinpath(@__DIR__, "..", "inputs", folder))["Max iterations"] == 150
+        for (folder, cap) in (("Inputs_2z_7tech", 150), ("Inputs_16z_GenX", 300))
+            @test load_settings(joinpath(@__DIR__, "..", "inputs", folder))["Max iterations"] == cap
         end
     end
 

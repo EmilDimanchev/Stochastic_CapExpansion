@@ -89,6 +89,8 @@ function CutPool(settings::Dict)
                    -1, Set{String}(), Set{String}(), Set{String}())
 end
 
+# Iterations a live cut may go without binding before prune! archives it, by solve type ("Anchor",
+# "Budget", "EV cap", "CVaR cap": the keys of Cut settings' "Prune window")
 prune_window(pool::CutPool, solve_type::String) = pool.cfg["Prune window"][solve_type]
 
 # Every Benders iteration adds one optimality cut per subproblem (scenario × time block), so the
@@ -97,7 +99,7 @@ prune_window(pool::CutPool, solve_type::String) = pool.cfg["Prune window"][solve
 n_subproblems(MP::Model) = length(MP[:alpha])
 cuts_retained(pool::CutPool, MP::Model) = round(Int, pool.cfg["Cuts retained per subproblem"] * n_subproblems(MP))
 cuts_per_round(pool::CutPool, MP::Model) = max(1, round(Int, pool.cfg["Cuts per round per subproblem"] * n_subproblems(MP)))
-n_archived(pool::CutPool) = length(pool.colof)
+n_archived(pool::CutPool) = length(pool.colof)   # cuts in the archive (restored or trimmed ones excluded)
 
 # Number of cuts currently live in MP (scans MP, so it also works without a pool).
 function count_live_cuts(MP::Model)
@@ -113,6 +115,7 @@ Archive / restore (private)
 
 =====================================#
 
+# The archive matrix row of MP variable v, adding a row the first time v appears in a cut
 function _row!(pool::CutPool, v::VariableRef)
     return get!(pool.col, v) do
         push!(pool.vars, v)
@@ -262,6 +265,8 @@ function separate!(pool::CutPool, MP::Model, settings::Dict, risk_aversion_weigh
     return output, (restored = restored, rounds = rounds, t_check = t_check, t_extra_mp = t_extra_mp)
 end
 
+# Records cut n in the trim statistics: its creation time on first sight, and the current clock as
+# its last-bound time when `bound`
 function _stamp!(pool::CutPool, n::String; bound::Bool = false)
     created, last_bound = get(pool.stats, n, (pool.clock, 0))
     pool.stats[n] = (created, bound ? pool.clock : last_bound)
@@ -269,9 +274,9 @@ end
 
 # After an MP solve (MP must still hold that solve's duals). A live cut binds when its dual
 # is at least "Binding tolerance"; binding cuts are stamped (for trim_cuts!) and recorded in
-# this group's binding set and, replacing the last call's, in bound_last. A cut first seen this solve (new, or brought back by seed!/
-# separate!) starts its grace period here; one that hasn't bound for `window` iterations is
-# archived.
+# this group's binding set and, replacing the last call's, in bound_last. A cut first seen this
+# solve (new, or brought back by seed!/separate!) starts its grace period here; one that hasn't
+# bound for `window` iterations is archived.
 function prune!(pool::CutPool, MP::Model, iteration::Int, window::Int)
     pool.clock += 1
     tol = pool.cfg["Binding tolerance"]

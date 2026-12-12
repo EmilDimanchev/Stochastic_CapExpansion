@@ -75,12 +75,14 @@ struct CompactLogger <: AbstractLogger
     min_level::LogLevel
     start::Float64 # time() the elapsed stamps count from
 end
+# A logger writing to `stream`, timing its stamps from `start`
 CompactLogger(stream::IO = stderr; min_level::LogLevel = Logging.Info, start::Float64 = time()) = CompactLogger(stream, min_level, start)
 
 Logging.min_enabled_level(logger::CompactLogger) = logger.min_level
 Logging.shouldlog(::CompactLogger, args...) = true
 Logging.catch_exceptions(::CompactLogger) = true
 
+# "[+hh:mm:ss]" for a time since the run started
 function elapsed_stamp(seconds::Real)
     s = max(floor(Int, seconds), 0)
     return @sprintf("[+%02d:%02d:%02d]", s ÷ 3600, (s % 3600) ÷ 60, s % 60)
@@ -109,6 +111,7 @@ function Logging.handle_message(logger::CompactLogger, level, message, _module, 
     return nothing
 end
 
+# The logger for a "Log style": compact and stamped for "della", full detail for "laptop"
 function run_logger(style::AbstractString, stream::IO = stderr)
     style == "della" && return CompactLogger(stream)
     return ConsoleLogger(stream, DETAIL; meta_formatter = laptop_metafmt)
@@ -127,8 +130,10 @@ Line builders (pure functions, so they can be tested without a run)
 
 const BUDGET_ABBREVIATIONS = Dict("Transformed" => "T", "System_Expected" => "SysEV", "Expected" => "EV", "CVaR" => "CVaR", "System_CVaR" => "SysCVaR",
                                   "System_Weighted_CVaR" => "SysWCVaR", "Investment" => "Inv")
+# The short name SOLVE| lines use for a budget type (the type itself if it has none)
 budget_abbreviation(budget_type::AbstractString) = get(BUDGET_ABBREVIATIONS, budget_type, budget_type)
 
+# Number formats of the ITER| and SOLVE| lines; parse_run_log reads them back
 fmt_pct(fraction::Real) = @sprintf("%.3g%%", 100 * fraction)
 fmt_val(x::Real) = @sprintf("%.7g", x)
 fmt_secs(x::Real) = @sprintf("%.3f", x) # ms resolution: laptop MP solves take a few ms
@@ -137,7 +142,8 @@ fmt_count(n::Integer) = n < 1000 ? string(n) : @sprintf("%.1fk", n / 1000)
 # `gap` and `UB` are numbers for a single-objective (anchor) solve, or vectors of
 # budget type => value pairs for an MGA solve. `sep` is the separate! stats of the MP solve
 # that produced this iterate; `time_reg` is nothing when no regularization solve ran.
-function iter_line(label::AbstractString, j::Integer; gap, UB, LB = nothing, time_mp::Real, time_sp::Real, sep, live::Integer, time_reg = nothing)
+function iter_line(label::AbstractString, j::Integer;
+        gap, UB, LB = nothing, time_mp::Real, time_sp::Real, sep, live::Integer, time_reg = nothing)
     parts = ["ITER| $label", "it $j"]
     if gap isa Real
         push!(parts, "gap $(fmt_pct(gap))")
@@ -196,12 +202,13 @@ function run_header(settings::AbstractDict, inputs::AbstractDict)
            "tol $(fmt_pct(settings["Convergence tolerance"])), max $(max_benders_iterations(settings)) it | solver $(settings["Solver"]) | costs in \$B/yr"
 end
 
+# "12m05s" under an hour, "3h07m" from there
 function fmt_duration(seconds::Real)
     s = round(Int, seconds)
     return s < 3600 ? @sprintf("%dm%02ds", s ÷ 60, s % 60) : @sprintf("%dh%02dm", s ÷ 3600, (s % 3600) ÷ 60)
 end
 
-# Conflicting constraints from an infeasible MP. Laptop: the full constraints, as before. Della:
+# Conflicting constraints from an infeasible MP. Laptop: the full constraints. Della:
 # names only (bounds, which have no name, as their short expression), at most `max_shown`.
 function show_conflicts(cons::AbstractVector; max_shown::Integer = 25)
     if detail_enabled()
@@ -221,11 +228,13 @@ Parser: ITER| and SOLVE| lines of a .out file back into tables
 
 const STAMP_RE = r"\[\+(\d+):(\d\d):(\d\d)\]"
 
+# Seconds since the start from a line's "[+hh:mm:ss]" stamp; missing for an unstamped (laptop) line
 function _stamp_seconds(line::AbstractString)
     m = match(STAMP_RE, line)
     return m === nothing ? missing : 3600 * parse(Int, m[1]) + 60 * parse(Int, m[2]) + parse(Int, m[3])
 end
 
+# Parsers for the formats above: a number, a count ("12" or "3.4k"), and the largest "x%" in a field
 _num(s::AbstractString) = parse(Float64, s)
 _count(s::AbstractString) = endswith(s, "k") ? round(Int, 1000 * _num(chop(s))) : parse(Int, s)
 _max_pct(s::AbstractString) = maximum(_num(m[1]) for m in eachmatch(r"(-?[\d.]+(?:e[-+]?\d+)?)%", s))

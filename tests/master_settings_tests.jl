@@ -40,6 +40,8 @@ end
         @test _errors_with(() -> check_master_settings(typo), "unknown [\"Thread\"]")
         bad = merge_settings_profile(base, Dict(MASTER_SETTINGS => Dict("Regularization strategy" => "level set")))
         @test _errors_with(() -> check_master_settings(bad), "Regularization strategy")
+        qtr = merge_settings_profile(base, Dict(MASTER_SETTINGS => Dict("Regularization strategy" => "QTR")))
+        @test _errors_with(() -> check_master_settings(qtr), "\"QTR\" (quadratic trust region) has been removed")
     end
 
     @testset "nest_master_settings moves old keys into the block" begin

@@ -1,6 +1,6 @@
 using Test
 using Distributed
-using Revise, JuMP, Gurobi, HiGHS, Ipopt, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributions
+using Revise, JuMP, Gurobi, HiGHS, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributions
 
 include("../src/Stochastic_CapExpansion.jl")
 using .Stochastic_CapExpansion

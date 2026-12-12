@@ -1,4 +1,4 @@
-export build_subproblems, set_capacity_parameters!, run_subproblem
+export set_capacity_parameters!, run_subproblem
 using Distributed, DistributedArrays, JuMP, Gurobi
 
 #==========
@@ -18,8 +18,10 @@ workers for a parallel build (the main process keeps just the shape and the work
 
 # (s, f, k, b): demand, gas and weather scenario, then time block
 const SubproblemKey = NTuple{4, Int}
+# On each worker: its own subproblem models, and the inputs and settings they were built with
 const WORKER_SP_CACHE = Dict{SubproblemKey, Model}()
 const WORKER_DATA_CACHE = Dict{Symbol, Any}()
+# On the main process: the keys each worker holds, and the worker holding each key
 const MASTER_WORKER_SP_KEYS = Dict{Int, Set{SubproblemKey}}()
 const MASTER_SCENARIO_TO_WORKER = Dict{SubproblemKey, Int}()
 const WORKER_SOLVE_COUNTER = Ref(0)
@@ -50,6 +52,8 @@ function _check_worker_set(SPs::SubproblemSet)
     return nothing
 end
 
+# Worker memory logging, off unless "Memory debug flag" is set: one line per logged solve with the
+# worker's free memory, how many models it caches and (optionally) the size of the result it returns
 function _worker_memory_debug_enabled()
     settings = get(WORKER_DATA_CACHE, :settings, nothing)
     return settings isa Dict && get(settings, "Memory debug flag", false)
@@ -78,6 +82,8 @@ function _worker_log_memory!(label::String, scenario_key::SubproblemKey; payload
     return nothing
 end
 
+# Worker-side steps of a parallel build (build_all_subproblems): store the inputs and settings, drop
+# the previous build's models, and build and cache one subproblem
 function _set_worker_problem_data!(inputs, settings)
     WORKER_DATA_CACHE[:inputs] = inputs
     WORKER_DATA_CACHE[:settings] = settings
@@ -98,7 +104,9 @@ function _build_and_cache_subproblem!(scenario_key::SubproblemKey)
     return nothing
 end
 
-function _run_cached_subproblem!(scenario_key::SubproblemKey, capacity::Vector{Float64}, capacity_line::Vector{Float64}, minimal_payload::Bool)
+# Solves one cached subproblem at the given capacities (MW) and returns its run_subproblem result
+function _run_cached_subproblem!(scenario_key::SubproblemKey, capacity::Vector{Float64},
+        capacity_line::Vector{Float64}, minimal_payload::Bool)
     SP = WORKER_SP_CACHE[scenario_key]
     set_subproblem_capacity!(SP, capacity, capacity_line)
     result = run_subproblem(SP, WORKER_DATA_CACHE[:inputs], WORKER_DATA_CACHE[:settings]; minimal_payload=minimal_payload)
@@ -108,7 +116,8 @@ end
 # Several capacity points on this worker's own scenarios, one after the other. Each cached
 # model only ever sees one point at a time and warm-starts from the previous point's basis.
 # Returns results[point][key index].
-function _run_cached_batch!(scenario_keys::Vector{SubproblemKey}, capacities::Vector{Vector{Float64}}, capacity_lines::Vector{Vector{Float64}}, minimal_payload::Bool)
+function _run_cached_batch!(scenario_keys::Vector{SubproblemKey}, capacities::Vector{Vector{Float64}},
+        capacity_lines::Vector{Vector{Float64}}, minimal_payload::Bool)
     return [[_run_cached_subproblem!(key, cap, line, minimal_payload) for key in scenario_keys] for (cap, line) in zip(capacities, capacity_lines)]
 end
 
@@ -126,6 +135,9 @@ function subproblem_blocks(inputs, settings)
     return [first_hours[first(p)]:last_hours[last(p)] for p in Iterators.partition(1:n_periods, per_block)]
 end
 
+# Builds every subproblem (S × F × K scenarios × B time blocks) and returns their SubproblemSet. In
+# parallel (with "Parallel flag" and workers running) each worker builds and keeps its share, assigned
+# round-robin; otherwise, or for a single scenario, they're built on the main process.
 function build_all_subproblems(inputs, settings)
     S = inputs["Number of demand scenarios"]
     F = inputs["Number of gas price scenarios"]
@@ -420,7 +432,9 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
 
 
     # Weighted the same way as the objective, so the zones sum to the SP objective
-    @expression(ED, cost_by_zone[z in 1:Z], sum(t_weights[t]*g[r,t]*res_zone_map[r,z]*cost_var[r] for r in zone_generators[z], t in 1:T; init = AffExpr(0.0)) + sum(t_weights[t]*cost_nse[t,z] for t in 1:T) + crm_slack_cost_by_zone[z])
+    @expression(ED, cost_by_zone[z in 1:Z],
+                sum(t_weights[t]*g[r,t]*res_zone_map[r,z]*cost_var[r] for r in zone_generators[z], t in 1:T; init = AffExpr(0.0))
+                + sum(t_weights[t]*cost_nse[t,z] for t in 1:T) + crm_slack_cost_by_zone[z])
     @expression(ED, emissions_by_zone[z in 1:Z], sum(t_weights[t]*g[r,t]*res_zone_map[r,z]*co2_factors[r] for r in zone_generators[z], t in 1:T; init = AffExpr(0.0)))
     # ~~~
     # Objective function
@@ -431,7 +445,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     return ED
 end
 
-
+# Sets the capacities (MW) of every subproblem in a main-process set
 function set_capacity_parameters!(SPs::SubproblemSet, capacity::Vector{Float64}, capacity_line::Vector{Float64})
     on_workers(SPs) && error("set_capacity_parameters!: these subproblems live on the workers; run_all_subproblems sets their capacities there.")
     for SP in SPs.models
@@ -447,6 +461,8 @@ function set_subproblem_capacity!(SP::Model, capacity::AbstractVector{<:Real}, c
     return SP
 end
 
+# Solves one subproblem and returns write_subproblem_results' Dict plus "coeff": 1 if the solve reached
+# optimality, else 0 (with a warning). The master multiplies the cut's alpha by it (add_optimality_cuts!).
 function run_subproblem(ED::Model, inputs, settings; minimal_payload::Bool=false)
     output = Dict{String, Any}()
 
@@ -534,6 +550,8 @@ end
 # every time, which is the previous behavior.
 const LAST_FORCED_GC_TOTAL_BYTES = Ref{Int64}(0)
 
+# One process's part of gc_all_processes!: a full collection unless it has allocated less than
+# `threshold_bytes` since its last one here (nothing = always collect). Returns whether it collected.
 function _gc_if_allocated(threshold_bytes::Union{Nothing,Int64})
     allocated = Base.gc_total_bytes(Base.gc_num()) - LAST_FORCED_GC_TOTAL_BYTES[]
     threshold_bytes === nothing || allocated >= threshold_bytes || return false
@@ -579,7 +597,13 @@ function release_freed_memory!()
     return sum(freed)
 end
 
-function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vector{Float64}, capacity_line::Vector{Float64}; minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
+# Solves every subproblem at one capacity point (capacity: resources, capacity_line: lines, MW), each
+# on the worker that holds it or on the main process, and returns one merged result per scenario
+# (S × F × K, see merge_block_results). With minimal_payload, results hold only the objective and the
+# capacity and line duals, which is all a Benders iteration needs.
+function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vector{Float64},
+        capacity_line::Vector{Float64};
+        minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
 
     block_results = Array{Dict{String, Any},4}(undef, size(SPs)...)
     if on_workers(SPs)
@@ -621,7 +645,9 @@ end
 # own them (build_all_subproblems); each worker gets ONE call that loops over the batch for its
 # own subproblems, so no two in-flight calls share a cached model and no per-point GC/dispatch.
 # Returns one S × F × K results array per point, identical to run_all_subproblems' output.
-function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities::Vector{Vector{Float64}}, capacity_lines::Vector{Vector{Float64}}; minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
+function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities::Vector{Vector{Float64}},
+        capacity_lines::Vector{Vector{Float64}};
+        minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
     n = length(capacities)
     length(capacity_lines) == n || error("run_subproblems_batch: $(n) capacity vectors but $(length(capacity_lines)) line vectors.")
     if !on_workers(SPs)
@@ -648,6 +674,9 @@ end
 # the same test write_results_benders applies before write_raw_scenario_results.
 writes_scenario_time_series(settings) = settings["Run settings"]["Write case files"] && settings["Write all scenarios flag"]
 
+# A solved subproblem's results: its objective ("SP objective") and the duals of its fixed capacities
+# ("capacity dual", "line dual"), rescaled to $ and $/MW; without minimal_payload also costs,
+# emissions and outcomes by zone, and the hourly series when writes_scenario_time_series(settings).
 function write_subproblem_results(ED::Model, inputs, settings; minimal_payload::Bool=false)
     output = Dict{String, Any}()
 
