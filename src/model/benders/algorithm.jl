@@ -125,7 +125,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     lb_stall_tol = mp_settings["LB stall tolerance"]
     lb_stall_count = 0
     prune_window_j = prune_window(cut_pool, solve_type)
-    gamma = 0.25 # regularization parameter handed to the regularization solve
+    gamma = 0.25 # passed to level_set_regularization, which uses LEVEL_SET_GAMMA instead
 
     gaps = []
     all_outputs_sp = Vector{Any}(undef, J_max)
@@ -428,9 +428,9 @@ function finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w
 end
 
 function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
-    alpha = VaR_Percent
-    if !(0.0 < alpha <= 1.0)
-        throw(ArgumentError("VaR_Percent must be in (0, 1]. Got $(alpha)."))
+    ψ = VaR_Percent # tail fraction: CVaR is the mean of the worst ψ share of outcomes
+    if !(0.0 < ψ <= 1.0)
+        throw(ArgumentError("VaR_Percent must be in (0, 1]. Got $(ψ)."))
     end
 
     # Flatten SP_obj and associated probabilities
@@ -455,7 +455,7 @@ function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
     # The tail rule itself lives in _cvar_tail_weights_sorted so GridFill
     # (src/model/sampling) uses exactly the same tail set; the sum below is taken
     # in the same (descending) order as before, so results are bit-for-bit unchanged.
-    sorted_indices, tail_weights = _cvar_tail_weights_sorted(sp_obj_flat, prob_flat, alpha)
+    sorted_indices, tail_weights = _cvar_tail_weights_sorted(sp_obj_flat, prob_flat, ψ)
     sp_obj_sorted = sp_obj_flat[sorted_indices]
 
     tail_weighted_sum = 0.0
@@ -464,19 +464,19 @@ function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
         tail_weighted_sum += sp_obj_sorted[i] * tail_weights[i]
     end
 
-    return tail_weighted_sum / alpha
+    return tail_weighted_sum / ψ
 end
 
 # Tail weights behind compute_cvar: sort outcomes descending and take probability mass
-# greedily until alpha is used up (the boundary scenario gets a fractional weight).
+# greedily until ψ is used up (the boundary scenario gets a fractional weight).
 # Returns the sort order and the weight of each sorted outcome (zeros after the tail);
-# the weights sum to alpha. `prob_flat` must already be normalized.
-function _cvar_tail_weights_sorted(sp_obj_flat::AbstractVector, prob_flat::AbstractVector, alpha::Real)
+# the weights sum to ψ. `prob_flat` must already be normalized.
+function _cvar_tail_weights_sorted(sp_obj_flat::AbstractVector, prob_flat::AbstractVector, ψ::Real)
     sorted_indices = sortperm(sp_obj_flat; rev = true)
     prob_sorted = prob_flat[sorted_indices]
     weights = zeros(length(sp_obj_flat))
 
-    remaining_tail_mass = alpha
+    remaining_tail_mass = ψ
     for i in eachindex(prob_sorted)
         if remaining_tail_mass <= 1e-14
             break
@@ -488,10 +488,10 @@ function _cvar_tail_weights_sorted(sp_obj_flat::AbstractVector, prob_flat::Abstr
 end
 
 # Same tail weights, but returned in the ORIGINAL scenario order, so that
-# dot(w, θ) / alpha == compute_cvar(θ, ...) and dot(w, g) / alpha is the CVaR subgradient.
-function cvar_tail_weights(θ::AbstractVector, p::AbstractVector, alpha::Real)
+# dot(w, θ) / ψ == compute_cvar(θ, ...) and dot(w, g) / ψ is the CVaR subgradient.
+function cvar_tail_weights(θ::AbstractVector, p::AbstractVector, ψ::Real)
     p_norm = p ./ sum(p)
-    sorted_indices, weights_sorted = _cvar_tail_weights_sorted(θ, p_norm, alpha)
+    sorted_indices, weights_sorted = _cvar_tail_weights_sorted(θ, p_norm, ψ)
     weights = zeros(length(θ))
     weights[sorted_indices] = weights_sorted
     return weights

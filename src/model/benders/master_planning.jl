@@ -313,8 +313,12 @@ function restore_master_basis!(MP)
     return nothing
 end
 
+# Where the level-set row sits between the bounds: eObj <= LB + LEVEL_SET_GAMMA·(UB - LB). 0.5 is the
+# midpoint. level_set_regularization uses this, not the gamma it is passed.
+const LEVEL_SET_GAMMA = 0.5
+
 function level_set_regularization(MP, UB, LB, gamma, settings)
-    gamma = 0.5
+    gamma = LEVEL_SET_GAMMA
     add_level_set_row!(MP, LB + gamma*(UB-LB))
 
     if settings["Solver"] == "HiGHS"
