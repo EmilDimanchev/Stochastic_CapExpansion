@@ -224,37 +224,6 @@ Regularization functions
 
 =====================================#
 
-function adjust_gamma(prev_UB, UBnew, LB, gamma)
-    Ia = prev_UB - UBnew;
-	Ip = prev_UB - LB-gamma*(prev_UB-LB);
-	ω = 0.5;
-	η₁ = 0.1;
-	η₂ = 0.9;
-    max_gamma = 0.75
-    min_gamma = 0.05 # keeps the level-set band from shrinking to a numerically fragile sliver
-	if Ia>=0 && Ip>0
-
-		r = Ia/Ip
-
-		if r <=η₁
-			#bad iteration: there wasn't enough improvement, we increase γ because we are less confident in the piecewise approximation in the master model
-			gamma = gamma/ω;
-		elseif η₁ <= r <= η₂
-			#okish iteration
-			#do nothing
-		else
-			#good iteration, we are feeling confident in the piecewise approximation in the master model and so we reduce γ
-			gamma = gamma*ω;
-		end
-        gamma = clamp(gamma, min_gamma, max_gamma)
-
-	else
-		#do nothing
-	end
-    return gamma
-end
-
-
 # The HiGHS options every ordinary master solve uses. The level-set and QTR solves swap the
 # optimizer out and back, and set_optimizer drops every attribute, so they restore from here.
 master_highs_optimizer() = optimizer_with_attributes(HiGHS.Optimizer, "solver" => "choose", "run_crossover" => "off",

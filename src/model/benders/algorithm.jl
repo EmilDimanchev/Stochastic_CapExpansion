@@ -140,9 +140,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     lb_stall_tol = mp_settings["LB stall tolerance"]
     lb_stall_count = 0
     prune_window_j = prune_window(cut_pool, solve_type)
-    gamma = 0.25 # Initial regularization parameter; will be adjusted based on gap. Starts
-                 # loose (few/unreliable cuts early on) and adjust_gamma tightens it down
-                 # to a floor of 0.05 as iterations prove the cut model trustworthy.
+    gamma = 0.25 # regularization parameter handed to the regularization solve
     phi = 0.5
     if regularization_strategy == "QTR"
         gamma = 0.5
@@ -378,7 +376,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
 
             if regularize
                 if regularization_strategy == "Level Set"
-                    #gamma = adjust_gamma(UB_hist[end-1], min_UB, LB, gamma)
                     log_detail("Applying level set regularization to master problem") #(gamma=$(round(gamma; digits=3)))")
                     time_reg = time()
                     output_mp = level_set_regularization(MP, min_UB, LB, gamma, settings)
