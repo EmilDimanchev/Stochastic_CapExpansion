@@ -35,6 +35,7 @@ struct GridFillPick
     attempt::Int                   # attempt number for its target cell
 end
 
+# Adds a sample's lineage and prediction columns (Parents, Weights, GF_*) to its Summary row
 function add_gridfill_columns!(df_syscost::DataFrame, pick::GridFillPick, g::Real)
     df_syscost[!, :Parents] = [join(pick.parent_names, ";")]
     df_syscost[!, :Weights] = [join(string.(round.(pick.weights; digits = 4)), ";")]
@@ -57,6 +58,8 @@ function add_gridfill_columns!(df_syscost::DataFrame, pick::GridFillPick, g::Rea
     return df_syscost
 end
 
+# The selected candidates (sel: (row of cands, distance at pick), from select_gridfill) as GridFillPicks,
+# named GridFill_<first_index>, GridFill_<first_index + 1>, ...
 function make_gridfill_picks(cands, sel, solves::AbstractVector, batch::Int, first_index::Int, layer::Int, attempts::AbstractVector{Int})
     return [GridFillPick("GridFill_$(first_index + k - 1)", batch, cands.cell[i], cands.aim[i, :], [solves[j].name for j in cands.tri[i, :]],
                          cands.W[i, :], cands.X[i, :], dist, cands.inv[i], cands.ub_ev[i], cands.lb_ev[i], cands.mid_ev[i],
@@ -164,6 +167,8 @@ function run_gridfill_sampling!(bank::AbstractVector, cut_pool, MP, SPs, inputs:
     release_freed_memory!()
     log_memory_status("GridFill start: cut store $(n_cuts(cuts)) cuts, $(length(solves)) solved plans")
 
+    # Targets: cells above the risk-weight sweep with no solved point yet, minus those too close to
+    # the hull's lower edge ("Boundary margin")
     sweep = cost_coords([fs for fs in solves if startswith(fs.name, "Risk_Weight")], anchors, α)
     cells = grid_cells(sweep, g, δcap)
     counts0 = cell_counts(cost_coords(solves, anchors, α), g)
@@ -192,6 +197,8 @@ function run_gridfill_sampling!(bank::AbstractVector, cut_pool, MP, SPs, inputs:
         end
         n_exhausted0 = length(state.exhausted)
 
+        # Candidates: prune the cuts to those active at the solved points and some random blends of
+        # them, then find blends for every open cell (on the workers when parallel)
         X = reduce(vcat, [fs.x' for fs in solves])
         Xref = hcat(permutedims(X), random_parent_blends(X, tuning.prune_blends, Xoshiro(hash((seed, rnd)))))
         keep = pruned_cut_indices(cuts, Xref)
@@ -209,6 +216,7 @@ function run_gridfill_sampling!(bank::AbstractVector, cut_pool, MP, SPs, inputs:
             record_attempt!(state, r.cell)
             record_no_candidate!(state, r.cell, get(counts, r.cell, 0), max_misses, max_dry)
         end
+        # Selection: greedy max-min over all cells' candidates, at most each cell's remaining quota
         cands = pool_candidates(results)
         quota = Dict(c => per_cell - get(counts, c, 0) for c in open_cells)
         sel = select_gridfill(cands, ctx, quota, min(batch_size, n_max - length(labels)); score = score)
@@ -223,6 +231,7 @@ function run_gridfill_sampling!(bank::AbstractVector, cut_pool, MP, SPs, inputs:
         picks = make_gridfill_picks(cands, sel, solves, rnd, length(labels) + 1, layer, attempts)
         pick_log === nothing || append!(pick_log, picks)
 
+        # Evaluation: solve every pick's subproblems; the solves become parents and their cuts join the table
         t_eval = @elapsed c, s, e, new_solves = evaluate(picks, SPs, inputs, settings, g)
         append!(rows_cap, c); append!(rows_syscost, s); append!(rows_emissions, e)
         append!(labels, [pk.name for pk in picks])
@@ -236,6 +245,7 @@ function run_gridfill_sampling!(bank::AbstractVector, cut_pool, MP, SPs, inputs:
         release_freed_memory!()
         log_memory_status("GridFill round $rnd: after evaluating $(length(picks)) samples")
 
+        # Feedback: a pick that failed or landed outside its target cell is a miss for that cell
         st = gridfill_batch_stats(picks, new_solves, ctx, settings["Convergence tolerance"])
         counts = cell_counts(cost_coords(solved(), anchors, α), g)
         pos = cost_coords(new_solves, anchors, α)
