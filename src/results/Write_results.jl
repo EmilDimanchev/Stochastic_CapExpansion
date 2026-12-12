@@ -136,8 +136,9 @@ function make_results_mapping_dfs(MP_output::Dict, SPs_output, cvar, ev, inputs:
                              SPs_output, cvar, ev, inputs, settings; eval_SPs = eval_SPs, cvar_eval = cvar_eval, ev_eval = ev_eval)
 end
 
-function make_results_mapping_dfs(capacities::AbstractVector, line_capacities::AbstractVector, SPs_output, tot_inv_cost, inv_cost_zone, cvar, ev, inputs::Dict, settings::Dict;
-                                   eval_SPs = [], cvar_eval = nothing, ev_eval = nothing)
+function make_results_mapping_dfs(capacities::AbstractVector, line_capacities::AbstractVector, SPs_output,
+        tot_inv_cost, inv_cost_zone, cvar, ev, inputs::Dict, settings::Dict;
+        eval_SPs = [], cvar_eval = nothing, ev_eval = nothing)
     return make_results_dfs(capacities, line_capacities, tot_inv_cost, inv_cost_zone,
                              SPs_output, cvar, ev, inputs, settings; eval_SPs = eval_SPs, cvar_eval = cvar_eval, ev_eval = ev_eval)
 end
@@ -198,7 +199,10 @@ function write_case_files(results::Dict, inputs::Dict, settings::Dict, results_f
         names = ["Gap"; names]
     end
     names = haskey(results, "Time Reg hist") ? [names; "MP Solve Time"; "SP Solve Time"; "Reg Solve Time"] : [names; "MP Solve Time"; "SP Solve Time"]
-    data = haskey(results, "Time Reg hist") ? hcat(stack(gaps, dims=1), stack(results["Capacity per iteration"], dims=1), stack(results["Time MP hist"], dims=1), stack(results["Time SP hist"], dims=1), stack(results["Time Reg hist"], dims=1)) : hcat(stack(gaps, dims=1), stack(results["Capacity per iteration"], dims=1), stack(results["Time MP hist"], dims=1), stack(results["Time SP hist"], dims=1))
+    columns = [stack(gaps, dims=1), stack(results["Capacity per iteration"], dims=1), stack(results["Time MP hist"], dims=1),
+               stack(results["Time SP hist"], dims=1)]
+    haskey(results, "Time Reg hist") && push!(columns, stack(results["Time Reg hist"], dims=1))
+    data = hcat(columns...)
     CSV.write(joinpath(results_folder, "Convergence.csv"), DataFrame(data, names))
 
     if settings["Write all scenarios flag"]
@@ -217,7 +221,8 @@ function write_case_files(results::Dict, inputs::Dict, settings::Dict, results_f
 
 end
 
-function write_raw_scenario_results(results_folder::String, sep::String, suffix::String, scenario_source, S::Int, F::Int, K::Int, Z::Int, time_index, resources)
+function write_raw_scenario_results(results_folder::String, sep::String, suffix::String, scenario_source,
+        S::Int, F::Int, K::Int, Z::Int, time_index, resources)
     df_gen = DataFrame()
     insertcols!(df_gen, 1, :Time => time_index)
     df_price = DataFrame()
@@ -288,7 +293,9 @@ function write_gaps!(gaps::AbstractVector, labels::AbstractVector,results_folder
     CSV.write(joinpath(results_folder, "Gaps.csv"), df_gaps)
 end
 
-function write_exploration_results!(results_cap::AbstractVector, results_syscost::AbstractVector, results_emissions::AbstractVector, results_folder::String, run_labels::AbstractVector = [], summary_name::String = ""; mapping = false)
+function write_exploration_results!(results_cap::AbstractVector, results_syscost::AbstractVector,
+        results_emissions::AbstractVector, results_folder::String, run_labels::AbstractVector = [],
+        summary_name::String = ""; mapping = false)
 
     if !isdir(results_folder)
         mkpath(results_folder)

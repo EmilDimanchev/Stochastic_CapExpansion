@@ -163,7 +163,11 @@ function add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_li
     # cache them (name => ConstraintRef) instead of later paying for constraint_by_name,
     # which forces MathOptInterface to rebuild its entire name index (see CutPool).
     new_cut_refs = Dict{String, ConstraintRef}()
-    opt_cuts = @constraint(MP, [s in 1:S, f in 1:F, k in 1:K, b in 1:B], coeffs[s,f,k,b]*MP[:alpha][s,f,k,b] >= SP_obj[s,f,k,b] + sum(cap_dual[r,s,f,k,b]*(MP[:x][r]-x_prev[r]) for r in 1:R) + sum(line_dual[l,s,f,k,b]*(MP[:x_line][l]-x_prev_line[l]) for l in 1:L), base_name = "optimality_cut_"*case*"_"*string(iteration)*"_")
+    opt_cuts = @constraint(MP, [s in 1:S, f in 1:F, k in 1:K, b in 1:B],
+                           coeffs[s,f,k,b]*MP[:alpha][s,f,k,b] >= SP_obj[s,f,k,b]
+                                                                  + sum(cap_dual[r,s,f,k,b]*(MP[:x][r]-x_prev[r]) for r in 1:R)
+                                                                  + sum(line_dual[l,s,f,k,b]*(MP[:x_line][l]-x_prev_line[l]) for l in 1:L),
+                           base_name = "optimality_cut_"*case*"_"*string(iteration)*"_")
     for con in opt_cuts
         new_cut_refs[name(con)] = con
     end
@@ -197,8 +201,8 @@ function run_planning_model(MP, settings, risk_aversion_weight)
     optimize!(MP)
     _log_solver_work!("MP", MP, settings)
     if termination_status(MP) != MOI.OPTIMAL
-        # One verbose retry. Its result is used if it solves: dropping it used to leave an empty
-        # output and a KeyError downstream ("Expected alpha", 16-zone run, Nov 2026).
+        # One verbose retry, whose result is used if it solves; otherwise there'd be no output and the
+        # loop would fail later on a missing key (e.g. "Expected alpha").
         @warn("Model did not solve to optimality. Status: ", termination_status(MP))
         unset_silent(MP)
         optimize!(MP)
@@ -429,7 +433,8 @@ function write_outputs(MP, settings; risk_aversion_weight=0.5)
         output["CVaR Loss"] = value.(MP[:u]).*scaling_factor_cost
         output["VaR"] = value.(MP[:ζ]).*scaling_factor_cost
         output["CVaR term"] = value(MP[:cvar_term])*scaling_factor_cost
-        output["Risk adjusted system cost"] = (value(MP[:inv_cost]) + risk_aversion_weight*value(MP[:expected_alpha]) + (1 - risk_aversion_weight)*value(MP[:cvar_term]))*scaling_factor_cost
+        output["Risk adjusted system cost"] = (value(MP[:inv_cost]) + risk_aversion_weight*value(MP[:expected_alpha])
+                                               + (1 - risk_aversion_weight)*value(MP[:cvar_term]))*scaling_factor_cost
     else
         output["CVaR Loss"] = 0
         output["VaR"] = 0
@@ -520,7 +525,9 @@ the weights normalize each axis by the spread between the w = 1 and w = 0 anchor
 transform_cvar = 1 / (CVaR(w=1) - CVaR(w=0)), transform_sys = 1 / (SysEV(w=0) - SysEV(w=1)).
 Types that need the CVaR terms error if the master doesn't have them. Returns (existing_budgets, constraint_dict).
 """
-function add_budget_constraint_bendersMP(model::Model, budget::Float64, budget_type::String, existing_budgets::Dict; risk_aversion::Float64 = -1.0, extreme_values::Dict = Dict(), constraint_dict::Dict = Dict())
+function add_budget_constraint_bendersMP(model::Model, budget::Float64, budget_type::String,
+        existing_budgets::Dict;
+        risk_aversion::Float64 = -1.0, extreme_values::Dict = Dict(), constraint_dict::Dict = Dict())
     spec = budget_constraint(budget_type)
     if budget_type == "System_Weighted_CVaR" && (risk_aversion < 0 || risk_aversion > 1)
         error("For System_Weighted_CVaR budget constraint, please provide a valid risk aversion weight between 0 and 1.")

@@ -380,7 +380,9 @@ prune_group_task(ctx, g, (alpha, beta)) = prune_group(alpha, beta, ctx.sets.prob
 
 # Prune every group for one budget step, on the workers when there are any. Identical results
 # either way: each group runs the same code on the same (rebuilt) blend sets.
-function prune_all_groups(table::CutTable, X::AbstractMatrix, cfg, step, seed::Integer, xscale::AbstractVector; parallel::Bool = cut_export_parallel_default())
+function prune_all_groups(table::CutTable, X::AbstractMatrix, cfg, step, seed::Integer,
+        xscale::AbstractVector;
+        parallel::Bool = cut_export_parallel_default())
     results = map_cut_groups(prune_context, (X, cfg, step, seed, xscale), prune_group_task, length(table.alpha),
                              g -> (table.alpha[g], table.beta[g]); parallel = parallel)
     return summarize_pruning(results, step.gap_tol)

@@ -137,7 +137,8 @@ fmt_count(n::Integer) = n < 1000 ? string(n) : @sprintf("%.1fk", n / 1000)
 # `gap` and `UB` are numbers for a single-objective (anchor) solve, or vectors of
 # budget type => value pairs for an MGA solve. `sep` is the separate! stats of the MP solve
 # that produced this iterate; `time_reg` is nothing when no regularization solve ran.
-function iter_line(label::AbstractString, j::Integer; gap, UB, LB = nothing, time_mp::Real, time_sp::Real, sep, live::Integer, time_reg = nothing)
+function iter_line(label::AbstractString, j::Integer;
+        gap, UB, LB = nothing, time_mp::Real, time_sp::Real, sep, live::Integer, time_reg = nothing)
     parts = ["ITER| $label", "it $j"]
     if gap isa Real
         push!(parts, "gap $(fmt_pct(gap))")

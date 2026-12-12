@@ -125,7 +125,9 @@ SPs and Eval_SPs are SubproblemSets; not annotated because worker_functions.jl i
 this file. Returns the results Dict ("MP", "SPs", "CVaR", "Expected Value", "Gaps", "LB_hist",
 "UB_hist", timings, ...).
 """
-function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_name::String; Eval_SPs = nothing, mapping = false, risk_aversion_weight = nothing, cut_pool = CutPool(settings), solve_type::String = "Anchor", mga_vector::Int = 0)
+function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_name::String;
+        Eval_SPs = nothing, mapping = false, risk_aversion_weight = nothing, cut_pool = CutPool(settings),
+        solve_type::String = "Anchor", mga_vector::Int = 0)
     J_max = max_benders_iterations(settings)
     risk_aversion_weight = bound_risk_weight(MP, risk_aversion_weight)
     solve_start = time()
@@ -316,7 +318,8 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
                 end
             end
 
-            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual, capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
+            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual,
+                                                     capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
             log_detail("Running investment problem")
             time_mp = time()
             output_mp_unst, sep = separate!(cut_pool, MP, settings, risk_aversion_weight)
@@ -387,7 +390,8 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         # Never hit the convergence branch, so `results` was never populated. Fail loudly
         # and specifically here rather than let the caller crash on a confusing
         # KeyError several frames away when it reads e.g. output["Gaps"].
-        error("Benders algorithm for case \"$(case_name)\" did not converge within $(J_max) iterations (final gap: $(round(gaps[end]*100; digits=4))%, target: $(round(conv_tol*100; digits=4))%).")
+        error("Benders algorithm for case \"$(case_name)\" did not converge within $(J_max) iterations " *
+              "(final gap: $(round(gaps[end]*100; digits=4))%, target: $(round(conv_tol*100; digits=4))%).")
     end
 
     # Report results
@@ -573,7 +577,9 @@ per subproblem is added. "System_Weighted_CVaR" budgets use settings["Risk avers
 (here mapping is never switched off and regularization is not used). `solve_type` is "Budget", "EV
 cap" or "CVaR cap", the keys of Cut settings' "Prune window". Returns the results Dict.
 """
-function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict, case_name::String; Eval_SPs = nothing, mapping = false, cut_pool = CutPool(settings), solve_type::String = "Budget", mga_vector::Int = 0)
+function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict, case_name::String;
+        Eval_SPs = nothing, mapping = false, cut_pool = CutPool(settings), solve_type::String = "Budget",
+        mga_vector::Int = 0)
     J_max = max_benders_iterations(settings)
     solve_start = time()
 
@@ -702,7 +708,8 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         end
 
 
-        # Build actual UBs based on risk aversion settings and budget types ---- supports multiple budget types at once, but will track the minimum UB across iterations for each type separately
+        # Build actual UBs based on risk aversion settings and budget types. Supports multiple budget
+        # types at once, tracking the minimum UB across iterations for each type separately
         for (i, budget_type) in enumerate(budget_types)
             if budget_type == "System_Expected"
                 UBs[i] = expected_value + output_mp["Inv_cost"]/scale
@@ -734,7 +741,8 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
 
         for (i, type) in enumerate(budget_types)
             gaps[i] = (min_UBs[i] - LBs[i])/abs(LBs[i])
-            log_detail("Budget type: $(type), Gap: $(round(gaps[i], digits=4) * 100)%, LB: $(round(LBs[i], digits=6)), UB: $(round(min_UBs[i], digits=6)), Time MP: $(round(time_mp; digits=2)) seconds, Time SP: $(round(time_sp; digits=2)) seconds")
+            log_detail("Budget type: $(type), Gap: $(round(gaps[i], digits=4) * 100)%, LB: $(round(LBs[i], digits=6)), " *
+                       "UB: $(round(min_UBs[i], digits=6)), Time MP: $(round(time_mp; digits=2)) seconds, Time SP: $(round(time_sp; digits=2)) seconds")
         end
         @info(iter_line(case_name, j; gap = [t => gaps[i] for (i, t) in enumerate(budget_types)], UB = [t => min_UBs[i] for (i, t) in enumerate(budget_types)],
                         time_mp = time_mp, time_sp = time_sp, sep = sep_hist[end], live = length(cut_pool.live)))
@@ -782,7 +790,8 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
                 end
             end
 
-            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual, capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
+            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual,
+                                                     capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
             log_detail("Running investment problem")
             time_mp = time()
             output_mp, sep = separate!(cut_pool, MP, settings, risk_aversion_weight)

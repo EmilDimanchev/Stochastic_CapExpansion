@@ -152,7 +152,9 @@ function read_summary_plans(path::String, inputs::Dict)
     return labels, X, meta
 end
 
-function reevaluate_summary_plans(SPs, inputs::Dict, settings::Dict, summary_csv::String, results_folder::String, summary_name::String; rows = nothing, kwargs...)
+function reevaluate_summary_plans(SPs, inputs::Dict, settings::Dict, summary_csv::String,
+        results_folder::String, summary_name::String;
+        rows = nothing, kwargs...)
     labels, X, meta = read_summary_plans(summary_csv, inputs)
     idx = rows === nothing ? collect(eachindex(X)) : collect(rows)
     done = evaluate_portfolios(SPs, inputs, settings, labels[idx], X[idx], meta[idx, :], results_folder, summary_name; kwargs...)

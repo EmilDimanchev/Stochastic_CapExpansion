@@ -98,7 +98,8 @@ function _build_and_cache_subproblem!(scenario_key::SubproblemKey)
     return nothing
 end
 
-function _run_cached_subproblem!(scenario_key::SubproblemKey, capacity::Vector{Float64}, capacity_line::Vector{Float64}, minimal_payload::Bool)
+function _run_cached_subproblem!(scenario_key::SubproblemKey, capacity::Vector{Float64},
+        capacity_line::Vector{Float64}, minimal_payload::Bool)
     SP = WORKER_SP_CACHE[scenario_key]
     set_subproblem_capacity!(SP, capacity, capacity_line)
     result = run_subproblem(SP, WORKER_DATA_CACHE[:inputs], WORKER_DATA_CACHE[:settings]; minimal_payload=minimal_payload)
@@ -108,7 +109,8 @@ end
 # Several capacity points on this worker's own scenarios, one after the other. Each cached
 # model only ever sees one point at a time and warm-starts from the previous point's basis.
 # Returns results[point][key index].
-function _run_cached_batch!(scenario_keys::Vector{SubproblemKey}, capacities::Vector{Vector{Float64}}, capacity_lines::Vector{Vector{Float64}}, minimal_payload::Bool)
+function _run_cached_batch!(scenario_keys::Vector{SubproblemKey}, capacities::Vector{Vector{Float64}},
+        capacity_lines::Vector{Vector{Float64}}, minimal_payload::Bool)
     return [[_run_cached_subproblem!(key, cap, line, minimal_payload) for key in scenario_keys] for (cap, line) in zip(capacities, capacity_lines)]
 end
 
@@ -420,7 +422,9 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
 
 
     # Weighted the same way as the objective, so the zones sum to the SP objective
-    @expression(ED, cost_by_zone[z in 1:Z], sum(t_weights[t]*g[r,t]*res_zone_map[r,z]*cost_var[r] for r in zone_generators[z], t in 1:T; init = AffExpr(0.0)) + sum(t_weights[t]*cost_nse[t,z] for t in 1:T) + crm_slack_cost_by_zone[z])
+    @expression(ED, cost_by_zone[z in 1:Z],
+                sum(t_weights[t]*g[r,t]*res_zone_map[r,z]*cost_var[r] for r in zone_generators[z], t in 1:T; init = AffExpr(0.0))
+                + sum(t_weights[t]*cost_nse[t,z] for t in 1:T) + crm_slack_cost_by_zone[z])
     @expression(ED, emissions_by_zone[z in 1:Z], sum(t_weights[t]*g[r,t]*res_zone_map[r,z]*co2_factors[r] for r in zone_generators[z], t in 1:T; init = AffExpr(0.0)))
     # ~~~
     # Objective function
@@ -579,7 +583,9 @@ function release_freed_memory!()
     return sum(freed)
 end
 
-function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vector{Float64}, capacity_line::Vector{Float64}; minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
+function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vector{Float64},
+        capacity_line::Vector{Float64};
+        minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
 
     block_results = Array{Dict{String, Any},4}(undef, size(SPs)...)
     if on_workers(SPs)
@@ -621,7 +627,9 @@ end
 # own them (build_all_subproblems); each worker gets ONE call that loops over the batch for its
 # own subproblems, so no two in-flight calls share a cached model and no per-point GC/dispatch.
 # Returns one S × F × K results array per point, identical to run_all_subproblems' output.
-function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities::Vector{Vector{Float64}}, capacity_lines::Vector{Vector{Float64}}; minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
+function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities::Vector{Vector{Float64}},
+        capacity_lines::Vector{Vector{Float64}};
+        minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
     n = length(capacities)
     length(capacity_lines) == n || error("run_subproblems_batch: $(n) capacity vectors but $(length(capacity_lines)) line vectors.")
     if !on_workers(SPs)

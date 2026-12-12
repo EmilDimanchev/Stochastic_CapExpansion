@@ -185,7 +185,8 @@ function aim_fractions(f)
     return (ev = Float64(vals[1]), cvar = Float64(vals[2]))
 end
 
-function GridFillContext(solves::AbstractVector, cuts::CutBank, anchors::GridFillAnchors, α::Real, g::Real; aim_frac = GRIDFILL_DEFAULT_AIM_FRAC, aim_margin::Real = GRIDFILL_DEFAULT_AIM_MARGIN)
+function GridFillContext(solves::AbstractVector, cuts::CutBank, anchors::GridFillAnchors, α::Real, g::Real;
+        aim_frac = GRIDFILL_DEFAULT_AIM_FRAC, aim_margin::Real = GRIDFILL_DEFAULT_AIM_MARGIN)
     0 <= aim_margin < 1 - GRIDFILL_AIM_LOW || error("GridFill \"Aim margin\" must be in [0, $(1 - GRIDFILL_AIM_LOW)), got $aim_margin.")
     X = reduce(vcat, [fs.x' for fs in solves])
     K = cost_coords(solves, anchors, α)

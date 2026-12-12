@@ -126,7 +126,9 @@ function run_anchors!(run::ExplorationRun, weights)
         # are unbounded in EV, which would distort the Summary
         record_solve!(run, "A $i/$(length(weights)) w=$risk", case_name, output, archive_before;
                       weight = risk, map_result = run.mapping && risk >= 0.00001)
-        extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling, "System CVaR" => (output["CVaR"] + output["MP"]["Inv_cost"])/scaling, "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
+        extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling,
+                                    "System CVaR" => (output["CVaR"] + output["MP"]["Inv_cost"])/scaling,
+                                    "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
 
         log_detail("Risk weight $risk solution has investment cost of $(output["MP"]["Inv_cost"])")
         log_detail("Expected value system cost of " * "Risk weight $risk" * " solution: $(output["Expected Value"] + output["MP"]["Inv_cost"])")
@@ -162,7 +164,8 @@ function add_mga_budget!(run::ExplorationRun, extreme_values)
         transform_sys = 1/(extreme_values[0.0]["System Expected"] - extreme_values[1.0]["System Expected"])
         budget_val_transform = transform_cvar*extreme_values[0.0]["CVaR"] + transform_sys*extreme_values[1.0]["System Expected"] + budget_settings["Budget offset"]
         @info("Budget value for transformed budget constraint: $budget_val_transform")
-        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, budget_val_transform, "Transformed", budgets; extreme_values = extreme_values, constraint_dict = constraint_dict)
+        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, budget_val_transform, "Transformed", budgets;
+                                                                   extreme_values = extreme_values, constraint_dict = constraint_dict)
         if tighten_budget
             budget_floor = compute_budget_floor(extreme_values, transform_cvar, transform_sys, budget_settings["Floor offset"])
             levels = compute_budget_tighten_schedule(budget_val_transform, budget_floor, step_size)
@@ -174,7 +177,8 @@ function add_mga_budget!(run::ExplorationRun, extreme_values)
         end
     elseif budget_type == "Box"
         budgets, constraint_dict = add_budget_constraint_bendersMP(MP, extreme_values[1.0]["CVaR"], "CVaR", budgets; constraint_dict = constraint_dict)
-        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, extreme_values[0.0]["System Expected"]*budget_settings["Budget multiplier"], "System_Expected", budgets; constraint_dict = constraint_dict)
+        ev_budget = extreme_values[0.0]["System Expected"]*budget_settings["Budget multiplier"]
+        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, ev_budget, "System_Expected", budgets; constraint_dict = constraint_dict)
     else
         error("Unknown budget type: $budget_type")
     end
@@ -218,14 +222,16 @@ function run_mga_vector!(run::ExplorationRun, iteration, iterations, vector, lev
             if !isempty(run.results_cap)
                 t_ckpt = @elapsed write_summary!(run)
                 run.checkpoint_time += t_ckpt
-                log_detail("Summary checkpoint after $run_name: $(round(t_ckpt; digits=3)) s ($(sum(nrow, run.results_cap)) rows), cumulative $(round(run.checkpoint_time; digits=3)) s")
+                log_detail("Summary checkpoint after $run_name: $(round(t_ckpt; digits=3)) s ($(sum(nrow, run.results_cap)) rows), " *
+                           "cumulative $(round(run.checkpoint_time; digits=3)) s")
             end
         catch e
             @warn("Summary checkpoint failed", exception = (e, catch_backtrace()))
         end
     end
     flush_outcomes!(run.outcomes)
-    log_memory_status("after MGA vector $iteration of $iterations (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans, $(sum(nrow, run.results_cap; init = 0)) summary rows)")
+    log_memory_status("after MGA vector $iteration of $iterations (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans, " *
+                      "$(sum(nrow, run.results_cap; init = 0)) summary rows)")
 end
 
 # Stage 3b. At one budget level of MGA vector `iteration`, caps each wing in `schedule` (wing type =>
@@ -314,12 +320,20 @@ end
 # (2), the MGA vectors with their budget levels and wing caps (3), GridFill (4), the Summary and
 # outcome file, and the cut export (5). Returns the MGA vectors, or nothing without exploration.
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
-function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict, results_folder::String, summary_folder::String; budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(), mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(), sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(), cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict())
+function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict,
+        results_folder::String, summary_folder::String;
+        budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(),
+        mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(),
+        sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(),
+        cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict())
 
     write_scenario_selection(inputs, summary_folder)
     built_with_time_series = writes_scenario_time_series(settings)   # what the subproblems were built to return
-    settings = resolve_all_settings(settings, Dict("Budget settings" => budget_settings, "Cap settings" => cap_settings, "Mapping settings" => mapping_settings,
-                                                   "Run settings" => run_settings, "Sampling settings" => sampling_settings, "Cut settings" => cut_settings, "Cut export settings" => cut_export_settings, "Outcome export settings" => outcome_export_settings))
+    settings = resolve_all_settings(settings, Dict("Budget settings" => budget_settings, "Cap settings" => cap_settings,
+                                                   "Mapping settings" => mapping_settings, "Run settings" => run_settings,
+                                                   "Sampling settings" => sampling_settings, "Cut settings" => cut_settings,
+                                                   "Cut export settings" => cut_export_settings,
+                                                   "Outcome export settings" => outcome_export_settings))
     budget_settings = settings["Budget settings"]
     sampling_settings = settings["Sampling settings"]
     cap_settings = settings["Cap settings"]
@@ -400,7 +414,9 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     return vectors
 end
 
-function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::String, summary_folder::String; budget_multiplier::Float64 = 1.1, vector_set::Union{AbstractVector, Nothing} = nothing, scenario::Int = -1)
+function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::String, summary_folder::String;
+        budget_multiplier::Float64 = 1.1, vector_set::Union{AbstractVector, Nothing} = nothing,
+        scenario::Int = -1)
     write_scenario_selection(new_inputs, summary_folder)
     configure_parallel_workers!(settings)
     # These solves aren't in an outcome file, so their per-scenario results go in the Summary
