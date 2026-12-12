@@ -1,4 +1,4 @@
-export build_subproblems, set_capacity_parameters!, run_subproblem
+export set_capacity_parameters!, run_subproblem
 using Distributed, DistributedArrays, JuMP, Gurobi
 
 #==========

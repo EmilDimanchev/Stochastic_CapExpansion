@@ -1,5 +1,5 @@
 module Stochastic_CapExpansion
-    using Revise, JuMP, Ipopt, Gurobi, DataFrames, CSV, YAML, Random, LinearAlgebra, Ipopt, Combinatorics, Dates, Distributed, DistributedArrays, Distributions
+    using Revise, JuMP, Ipopt, Gurobi, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributed, DistributedArrays, Distributions
     using GLPK, Clarabel
    function include_all_in_folder(folder_path::String)
         files = readdir(folder_path, join=true)
@@ -19,8 +19,8 @@ module Stochastic_CapExpansion
     end
     cd("..")
 
-    export add_budget_constraint!, add_nse_cap!, set_objective!, write_results, write_exploration_results!, load_input_data
-    export generate_weights, load_settings, adjust_gamma
+    export write_exploration_results!, load_input_data
+    export generate_weights, load_settings
     export benders_algorithm, compute_cvar
     export run_planning_model, build_planning_model, add_optimality_cuts!, add_risk_terms!, add_budget_constraint_bendersMP, update_budget_constraint_bendersMP!, set_objective_bendersMP!
     export run_all_subproblems, build_all_subproblems, set_capacity_parameters!, run_subproblem
