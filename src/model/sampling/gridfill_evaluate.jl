@@ -22,7 +22,7 @@ struct GridFillPick
     parent_names::Vector{String}
     weights::Vector{Float64}
     x::Vector{Float64}             # capacities to solve, MW
-    novelty::Float64               # range-scaled distance to the nearest solved point / earlier pick, at selection
+    novelty::Float64               # distance from the solved points and earlier picks at selection, see novelty (gridfill_sampler.jl)
     inv::Float64                   # exact (linear)
     ub_ev::Float64
     lb_ev::Float64
@@ -216,7 +216,7 @@ function run_gridfill_sampling!(bank::AbstractVector, cut_pool, MP, SPs, inputs:
             record_attempt!(state, r.cell)
             record_no_candidate!(state, r.cell, get(counts, r.cell, 0), max_misses, max_dry)
         end
-        # Selection: greedy max-min over all cells' candidates, at most each cell's remaining quota
+        # Selection: greedy on novelty over all cells' candidates, at most each cell's remaining quota
         cands = pool_candidates(results)
         quota = Dict(c => per_cell - get(counts, c, 0) for c in open_cells)
         sel = select_gridfill(cands, ctx, quota, min(batch_size, n_max - length(labels)); score = score)
