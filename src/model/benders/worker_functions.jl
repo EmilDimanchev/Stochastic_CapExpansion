@@ -183,6 +183,7 @@ function build_all_subproblems(inputs, settings)
 end
 
 # Gurobi attributes of every subproblem (set_gurobi_attributes! is in master_planning.jl).
+# LPWarmStart isn't here: prepare_subproblem_start! sets it.
 # Method -1 (automatic) with Crossover 1: a basis is always left for the next solve, and automatic
 # method selection picks warm-started simplex when one exists, falling back to barrier/concurrent for
 # a cold or very large LP.
@@ -228,6 +229,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     ED.ext[:Availability_scenario] = availability_scenario
     ED.ext[:Period_weights_scenario] = period_weights_scenario
     ED.ext[:Demand_adder_scenario] = demand_adder_scenario
+    ED.ext[:Solve_count] = 0 # completed solves, read by prepare_subproblem_start!
     if settings["Solver"] == "HiGHS"
         set_optimizer(ED, HiGHS.Optimizer)
         set_optimizer_attribute(ED, "primal_feasibility_tolerance", 1e-3)
@@ -454,11 +456,33 @@ function set_capacity_parameters!(SPs::SubproblemSet, capacity::Vector{Float64},
 end
 
 # Capacities a subproblem is solved at (MW): a bound change on the fixed x / x_line variables, made in
-# place in the solver so the next solve warm-starts from the previous basis.
+# place in the solver so the next solve can warm-start from the previous basis (prepare_subproblem_start!).
 function set_subproblem_capacity!(SP::Model, capacity::AbstractVector{<:Real}, capacity_line::AbstractVector{<:Real})
     fix.(SP[:x], capacity)
     fix.(SP[:x_line], capacity_line)
     return SP
+end
+
+# Run right before each solve of a subproblem. Its first "Cold subproblem rounds" solves start from
+# scratch, and later ones warm-start from the previous solve's basis. The master's first few capacity
+# points are far apart, and simplex from a basis that no longer fits is much slower than starting
+# over: on the 16-zone Della run the second round took 2,123 s, against 27 s for the first (cold) one.
+# Missing or 0 means always warm-start.
+function prepare_subproblem_start!(ED::Model, settings)
+    solves, cold_rounds = ED.ext[:Solve_count], get(settings, "Cold subproblem rounds", 0)
+    if settings["Solver"] == "Gurobi"
+        # 0 ignores the previous basis; 1 is Gurobi's default. Only set when it changes.
+        if solves == 0 && cold_rounds > 0
+            set_optimizer_attribute(ED, "LPWarmStart", 0)
+        elseif solves == cold_rounds
+            set_optimizer_attribute(ED, "LPWarmStart", 1)
+        end
+    elseif settings["Solver"] == "HiGHS" && 0 < solves < cold_rounds
+        # HiGHS has no such option, so drop its basis and solution (the model and options stay)
+        HiGHS.Highs_clearSolver(unsafe_backend(ED))
+    end
+    ED.ext[:Solve_count] = solves + 1
+    return nothing
 end
 
 # Solves one subproblem and returns write_subproblem_results' Dict plus "coeff": 1 if the solve reached
@@ -466,6 +490,7 @@ end
 function run_subproblem(ED::Model, inputs, settings; minimal_payload::Bool=false)
     output = Dict{String, Any}()
 
+    prepare_subproblem_start!(ED, settings)
     optimize!(ED)
     _log_solver_work!("SP", ED, settings)
     if termination_status(ED) != MOI.OPTIMAL

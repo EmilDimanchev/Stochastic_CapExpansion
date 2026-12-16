@@ -54,6 +54,7 @@ Master problem settings: # read through master_settings(settings), src/settings/
 Parallel flag: true
 Workers: 8
 Subproblem threads: 1 # Gurobi Threads per subproblem solve; each worker solves its own subproblems, so 1 keeps one thread per worker
+Cold subproblem rounds: 4 # each subproblem's first solves after it's built start from scratch instead of from the previous basis, since the first capacity points are far apart (0: always warm-start)
 Memory debug flag: false
 Warmstart debug flag: false # log simplex/barrier iteration counts after every master and subproblem solve, to check warm starts
 # Temporal decomposition: split each scenario's representative periods evenly into this many

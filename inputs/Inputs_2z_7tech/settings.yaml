@@ -54,6 +54,7 @@ Master problem settings: # read through master_settings(settings), src/settings/
 Parallel flag: true
 Workers: 8
 Subproblem threads: 1 # Gurobi Threads per subproblem solve; each worker solves its own subproblems, so 1 keeps one thread per worker
+Cold subproblem rounds: 4 # each subproblem's first solves after it's built start from scratch instead of from the previous basis, since the first capacity points are far apart (0: always warm-start)
 Worker GC threshold MB: null # after each subproblem round, a process only does its forced full GC if it allocated at least this many MB since the last one (null: always, the original behavior)
 Subproblem names: true # false: skip JuMP name strings on subproblem variables/constraints (smaller worker heap; nothing reads them)
 Memory debug flag: false
