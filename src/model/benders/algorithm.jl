@@ -1,6 +1,26 @@
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Stochastic equilibrium model algorithm
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#=====================================
+
+Benders decomposition loops for the two-stage capacity expansion model
+
+The master problem (master_planning.jl) chooses capacities; one economic-dispatch subproblem per
+scenario and time block (worker_functions.jl) prices them and returns a cut. Two loops drive this:
+
+  benders_algorithm  cost solve: minimize inv + w·E[op cost] + (1 - w)·CVaR[op cost] (the
+                     risk-weight anchors)
+  mga_benders        MGA solve: minimize a capacity direction subject to budget constraints on
+                     cost (each MGA vector, budget level and wing cap)
+
+Both run the same iteration: solve the master (with cut separation, cut_pool.jl), solve every
+subproblem at its plan, compute the bounds, stop at convergence or add one cut per subproblem.
+The cost formulas they share (expected_cost, risk_weighted_cost, compute_cvar, ...) and the
+end-of-solve work (finish_converged_solve!) are defined below the loops.
+
+Notation: S, F, K: demand, gas price and weather scenario counts; B: time blocks per scenario;
+θ: S × F × K operating costs; w: risk weight (1 = expected cost only, 0 = CVaR only); ψ: CVaR tail
+fraction ("Value-at-Risk percent"); LB, UB: lower and upper bounds; gap = (UB - LB) / |LB|.
+Costs inside the loops are in units of settings["Scaling factor cost"] dollars.
+
+=====================================#
 
 
 export benders_algorithm
@@ -76,45 +96,60 @@ function bound_risk_weight(MP::Model, risk_aversion_weight)
     return w
 end
 
-# SPs (and Eval_SPs) are SubproblemSets; not annotated because worker_functions.jl is included after this file
-# risk_aversion_weight defaults to the weight of the master's objective (bound_risk_weight).
-function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_name::String; Eval_SPs = nothing, mapping = false, risk_aversion_weight = nothing, cut_pool = CutPool(settings), solve_type::String = "Anchor", mga_vector::Int = 0)
+"""
+    benders_algorithm(inputs, settings, MP, SPs, case_name; Eval_SPs, mapping, risk_aversion_weight, cut_pool, solve_type, mga_vector)
+
+Solves the master's cost objective, inv + w·E[θ] + (1 - w)·CVaR_ψ[θ], by Benders decomposition, where
+w is the risk weight MP's objective was set with (set_objective_bendersMP!; `risk_aversion_weight`,
+if passed, must agree) and θ the S × F × K scenario operating costs from the subproblems SPs.
+
+Each iteration j solves the master (separate!), solves the subproblems at its plan, and bounds the
+objective: LB is the master's objective value (the best so far is kept), UB the cost of the best
+plan evaluated so far (inv + w·E[θ] + (1 - w)·CVaR[θ]), gap = (UB - LB) / |LB|. At gap <=
+"Convergence tolerance" the master is re-solved and its plan evaluated with the full payload
+(finish_converged_solve!); otherwise one cut per subproblem (scenario × time block) is added. A
+solve that hasn't converged after "Max iterations" errors.
+
+- `Eval_SPs`: evaluation subproblems the final plan is also scored on (results "SPs_eval",
+  "CVaR_Eval", "Expected Value Eval").
+- `mapping`: keep every iterate within "Mapping gap threshold" (results "All MP/SP outputs per
+  iteration", "CVaR_hist", "Expected Value hist", from "first_write"), and turn regularization off
+  once the first one is kept. Ignored at w = 0, whose iterates are unbounded in expected cost.
+  Mapping needs each iterate's full subproblem results, so it also turns minimal_payload off.
+- minimal_payload (internal): during the iterations the subproblems return only what the cuts and
+  bounds need; the final evaluation always gets the full payload.
+- `cut_pool`, `solve_type`, `mga_vector`: the shared CutPool, the "Prune window" key for this solve,
+  and the seed group (0 for the anchors; see seed!).
+
+SPs and Eval_SPs are SubproblemSets; not annotated because worker_functions.jl is included after
+this file. Returns the results Dict ("MP", "SPs", "CVaR", "Expected Value", "Gaps", "LB_hist",
+"UB_hist", timings, ...).
+"""
+function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_name::String;
+        Eval_SPs = nothing, mapping = false, risk_aversion_weight = nothing, cut_pool = CutPool(settings),
+        solve_type::String = "Anchor", mga_vector::Int = 0)
     J_max = max_benders_iterations(settings)
     risk_aversion_weight = bound_risk_weight(MP, risk_aversion_weight)
     solve_start = time()
 
     # Initialize
-    settings["Search equilibria"] = false
     S = inputs["Number of demand scenarios"]
     F = inputs["Number of gas price scenarios"]
     K = inputs["Number of weather scenarios"]
-    G = inputs["Number of generation resources"]    
-    O =  inputs["Number of storage resources"]
-    R = G + O
-    T = inputs["Number of periods"]
-    L = inputs["Number of lines"]
 
     conv_tol = settings["Convergence tolerance"]
     capacity_mix = []
     line_expansion = []
     results = Dict{String, Any}()
     output_mp = Dict{String, Any}()
-    output_mp_unst = Dict{String, Any}()
 
-    if Eval_SPs !== nothing
-        log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
-        (S_eval, F_eval, K_eval) = scenario_dims(Eval_SPs)
-        P_eval = inputs["Full Demand scenario probabilities"]
-        P_f_eval = inputs["Full Gas price scenario probabilities"]
-        P_k_eval = inputs["Full Weather scenario probabilities"]
-    end
+    Eval_SPs === nothing || log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
 
 
 
     # Initializing new bound settings
     LB_hist = [-Inf]
     UB_hist = [Inf]
-    inv_cost_hist = []
     time_mp_hist = []
     time_sp_hist = []
     time_reg_hist = []
@@ -124,13 +159,12 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     P_f = inputs["Gas price scenario probabilities"]
     P_k = inputs["Weather scenario probabilities"]
     VaR_Percent = settings["Value-at-Risk percent"] 
+    scale = settings["Scaling factor cost"] # costs in the master are in units of this many $
     # Bounds include CVaR whenever the master's objective does, whatever "Risk aversion flag" says
     risk_aversion_flag = risk_aversion_weight < 1
     expected_value = 0.0
     cvar_estimate = 0.0
     min_UB = Inf
-    unst_LB = -Inf
-    inv_cost_unst = 0.0
     # Stagnation fallback: if the LB hasn't moved for `lb_stall_limit` iterations, regularization is
     # turned off for the rest of this solve (see the regularization branch).
     mp_settings = master_settings(settings)
@@ -140,13 +174,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     lb_stall_tol = mp_settings["LB stall tolerance"]
     lb_stall_count = 0
     prune_window_j = prune_window(cut_pool, solve_type)
-    gamma = 0.25 # Initial regularization parameter; will be adjusted based on gap. Starts
-                 # loose (few/unreliable cuts early on) and adjust_gamma tightens it down
-                 # to a floor of 0.05 as iterations prove the cut model trustworthy.
-    phi = 0.5
-    if regularization_strategy == "QTR"
-        gamma = 0.5
-    end
+    gamma = 0.25 # passed to level_set_regularization, which uses LEVEL_SET_GAMMA instead
 
     gaps = []
     all_outputs_sp = Vector{Any}(undef, J_max)
@@ -172,22 +200,11 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     output_mp, sep = separate!(cut_pool, MP, settings, risk_aversion_weight)
     time_mp = time() - time_mp
     push!(sep_hist, sep)
-    alpha_ev = output_mp["Expected alpha"]/settings["Scaling factor cost"]
-
-    if risk_aversion_flag
-        u_cvar = output_mp["CVaR term"]/settings["Scaling factor cost"]
-        risk_adjusted_LB = risk_aversion_weight*alpha_ev + (1-risk_aversion_weight)*u_cvar
-        LB = risk_adjusted_LB + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-    else
-        LB = alpha_ev + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-    end
+    LB = master_lower_bound(output_mp, risk_aversion_weight, scale)
     capacity_mix_initial = output_mp["Capacity"]
     line_expansion_initial = output_mp["Line expansion"]
     push!(capacity_mix, capacity_mix_initial)
     push!(line_expansion, line_expansion_initial)
-    stab_cent_cap = capacity_mix_initial
-    stab_cent_line = line_expansion_initial
-    push!(inv_cost_hist, output_mp["Inv_cost"]/settings["Scaling factor cost"])
     push!(time_mp_hist, time_mp)
 
 
@@ -206,11 +223,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ 
 
         log_detail("Running economic dispatch sub-problems")
-        sp_obj_per_iter = zeros(S, F, K)
-        sp_all_results = Array{Any}(undef, S, F, K)
 
-
-        #set_capacity_parameters!(SPs, capacity_mix[j], line_expansion[j])
 
     
         time_sp = time()
@@ -218,9 +231,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         time_sp = time() - time_sp
         push!(time_sp_hist, time_sp)
 
-        sp_all_results = outputs_sp
-
-        sp_obj_per_iter = reshape([outputs_sp[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
+        sp_obj_per_iter = scenario_objectives(outputs_sp, S, F, K)
         
         # One cut per subproblem (scenario × time block); sp_obj_per_iter stays per scenario for the UB
         cut_terms = block_cut_terms(outputs_sp)
@@ -229,23 +240,22 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
             "sp_obj_per_iter" => sp_obj_per_iter,
             "cut_terms" => cut_terms,
         ])
-        expected_value = sum(P[s]*P_f[f]*P_k[k]*sp_obj_per_iter[s,f,k] for s in 1:S, f in 1:F, k in 1:K)/settings["Scaling factor cost"] 
+        expected_value = expected_cost(sp_obj_per_iter, P, P_f, P_k)/scale
         cvar_estimate = 0.0
     
+        # Always true for a real SubproblemSet; kept for a possible single-scenario comparison case
         if all(scenario_dims(SPs) .>= (1,1,1))
-            cvar_estimate = compute_cvar(sp_obj_per_iter, P, P_f, P_k, VaR_Percent)/settings["Scaling factor cost"]
+            cvar_estimate = compute_cvar(sp_obj_per_iter, P, P_f, P_k, VaR_Percent)/scale
         end
         
 
         if risk_aversion_flag
-            UB = risk_aversion_weight*expected_value + (1-risk_aversion_weight)*cvar_estimate + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-        else    
-            UB = expected_value + output_mp["Inv_cost"]/settings["Scaling factor cost"]
+            UB = risk_weighted_cost(output_mp["Inv_cost"]/scale, expected_value, cvar_estimate, risk_aversion_weight)
+        else
+            UB = expected_value + output_mp["Inv_cost"]/scale
         end
         if UB < min_UB
             min_UB = UB
-            stab_cent_cap = capacity_mix[j]
-            stab_cent_line = line_expansion[j]
         end
         push!(UB_hist, min_UB)
         
@@ -253,19 +263,6 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # MARK: Convergence check
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-        # UB
-        #ub_estimate = SP_obj[j]./settings["Scaling factor cost"]
-        #push!(upper_bounds, ub_estimate)
-        
-        #gaps = (upper_bounds[j].-lower_bounds[j])./lower_bounds[j]  
-        
-        #if any(1e-6 .< gaps .< 0)
-        #    @warn("Negative gap detected; check model formulation.")
-        #end
-
-            
-        #@info("Maximum percentage gap: $(maximum(abs.(gaps)) * 100)%")
 
         gap = (min_UB - LB)/abs(LB)
         push!(gaps, gap)
@@ -278,25 +275,20 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         end
 
 
-        #if maximum(abs.(gaps)) <= conv_tol
         if gap <= conv_tol    
             log_detail("Convergence achieved with maximum percentage gap of $((gap) * 100)%")
             final_start = time()
-            output_mp = run_planning_model(MP, settings, risk_aversion_weight)
-            #set_capacity_parameters!(SPs, output_mp["Capacity"])
-            sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+            output_mp, sp_all_results = finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, risk_aversion_weight)
             all_outputs_mp[j] = output_mp
             all_outputs_sp[j] = sp_all_results
-            evs[j] = sum(P[s]*P_f[f]*P_k[k]*sp_all_results[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K)
-            cvars[j] = compute_cvar(reshape([sp_all_results[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K)), P, P_f, P_k, VaR_Percent)
+            evs[j] = expected_cost(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k)
+            cvars[j] = compute_cvar(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k, VaR_Percent)
             push!(time_reg_hist, 0.0)
-            results["MP"] = output_mp
-            results["SPs"] = sp_all_results
-            results["CVaR"] = cvar_estimate*settings["Scaling factor cost"]
-            results["Expected Value"] = expected_value*settings["Scaling factor cost"]
+            # From the final re-solve's subproblems, so they describe the plan in results["MP"]
+            # (the re-solve can land on a different plan than the last iterate's)
+            results["CVaR"] = cvars[j]
+            results["Expected Value"] = evs[j]
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
-            #results["Upper bounds"] = upper_bounds
-            #results["Lower bounds"] = lower_bounds
             results["LB_hist"] = LB_hist
             results["UB_hist"] = UB_hist
             results["Time MP hist"] = time_mp_hist
@@ -312,24 +304,13 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
             end
             results["Sep hist"] = sep_hist
             results["Live cuts at start"] = live_cuts_at_start
-
-            # Evaluate MP sol on Eval SPs if needed
-            if Eval_SPs !== nothing
-                log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
-                outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
-                results["SPs_eval"] = outputs_sp_eval
-                results["CVaR_Eval"] = compute_cvar(reshape([outputs_sp_eval[s,f,k]["SP objective"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval], (S_eval, F_eval, K_eval)), P_eval, P_f_eval, P_k_eval, VaR_Percent)
-                results["Expected Value Eval"] = sum(P_eval[s]*P_f_eval[f]*P_k_eval[k]*outputs_sp_eval[s,f,k]["SP objective"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-            
-            end
             results["Time final"] = time() - final_start
-
             break
         else
             if mapping && gap <= settings["Mapping settings"]["Mapping gap threshold"]
                 all_outputs_sp[j] = outputs_sp
-                cvars[j] = cvar_estimate*settings["Scaling factor cost"]
-                evs[j] = expected_value*settings["Scaling factor cost"]
+                cvars[j] = cvar_estimate*scale
+                evs[j] = expected_value*scale
                 all_outputs_mp[j] = output_mp
 
                 if indicator_written == false
@@ -339,22 +320,15 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
                 end
             end
 
-            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual, capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
+            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual,
+                                                     capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
             log_detail("Running investment problem")
             time_mp = time()
             output_mp_unst, sep = separate!(cut_pool, MP, settings, risk_aversion_weight)
             time_mp = time() - time_mp
             push!(time_mp_hist, time_mp)
             push!(sep_hist, sep)
-            alpha_ev = output_mp_unst["Expected alpha"]/settings["Scaling factor cost"]
-            if risk_aversion_flag
-                u_cvar = output_mp_unst["CVaR term"]/settings["Scaling factor cost"]
-                risk_adjusted_LB = risk_aversion_weight*alpha_ev + (1-risk_aversion_weight)*u_cvar
-                LB_unst = risk_adjusted_LB + output_mp_unst["Inv_cost"]/settings["Scaling factor cost"]
-            else
-                LB_unst  = alpha_ev + output_mp_unst["Inv_cost"]/settings["Scaling factor cost"]
-            end
-            inv_cost_unst = output_mp_unst["Inv_cost"]/settings["Scaling factor cost"]
+            LB_unst = master_lower_bound(output_mp_unst, risk_aversion_weight, scale)
             LB_prev = LB
             LB = max(LB, LB_unst)
             lb_stall_count = (LB - LB_prev) <= lb_stall_tol*abs(LB) ? lb_stall_count + 1 : 0
@@ -378,8 +352,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
 
             if regularize
                 if regularization_strategy == "Level Set"
-                    #gamma = adjust_gamma(UB_hist[end-1], min_UB, LB, gamma)
-                    log_detail("Applying level set regularization to master problem") #(gamma=$(round(gamma; digits=3)))")
+                    log_detail("Applying level set regularization to master problem")
                     time_reg = time()
                     output_mp = level_set_regularization(MP, min_UB, LB, gamma, settings)
                     time_reg = time() - time_reg
@@ -392,32 +365,8 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
                         # solution we already have and move on; the next iteration's cuts
                         # will likely shift the level enough for it to solve cleanly again.
                         output_mp = output_mp_unst
-                    else
-                        alpha_ev_stb = output_mp["Expected alpha"]/settings["Scaling factor cost"]
-                        if risk_aversion_flag
-                            u_cvar_stb = output_mp["CVaR term"]/settings["Scaling factor cost"]
-                            risk_adjusted_LB_stb = risk_aversion_weight*alpha_ev_stb + (1-risk_aversion_weight)*u_cvar_stb
-                            #LB = risk_adjusted_LB_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-                        else
-                            #LB = alpha_ev_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-                        end
-                        #@info("Pre-reg LB: $LB_unst, Post-reg LB: $LB")
                     end
                     push!(time_reg_hist, time_reg)
-                elseif regularization_strategy == "QTR"
-                    x_vector = vcat(vec(output_mp_unst["Capacity"]), vec(output_mp_unst["Line expansion"]))
-                    gamma, phi = set_gamma_qtr(gamma, phi, inv_cost_unst, inv_cost_hist[end], x_vector)
-                    output_mp = qtr_regularization(MP, stab_cent_cap, stab_cent_line, gamma, settings)
-                    alpha_ev_stb = output_mp["Expected alpha"]/settings["Scaling factor cost"]
-                    if risk_aversion_flag
-                        u_cvar_stb = output_mp["CVaR term"]/settings["Scaling factor cost"]
-                        risk_adjusted_LB_stb = risk_aversion_weight*alpha_ev_stb + (1-risk_aversion_weight)*u_cvar_stb
-                        #LB = risk_adjusted_LB_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-                    else
-                        #LB = alpha_ev_stb + output_mp["Inv_cost"]/settings["Scaling factor cost"]
-                    end
-                    #@info("Pre-reg LB: $LB_unst, Post-reg LB: $LB")
-                    push!(inv_cost_hist, output_mp["Inv_cost"]/settings["Scaling factor cost"])
                 end
             else
                 output_mp = output_mp_unst
@@ -443,7 +392,8 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         # Never hit the convergence branch, so `results` was never populated. Fail loudly
         # and specifically here rather than let the caller crash on a confusing
         # KeyError several frames away when it reads e.g. output["Gaps"].
-        error("Benders algorithm for case \"$(case_name)\" did not converge within $(J_max) iterations (final gap: $(round(gaps[end]*100; digits=4))%, target: $(round(conv_tol*100; digits=4))%).")
+        error("Benders algorithm for case \"$(case_name)\" did not converge within $(J_max) iterations " *
+              "(final gap: $(round(gaps[end]*100; digits=4))%, target: $(round(conv_tol*100; digits=4))%).")
     end
 
     # Report results
@@ -453,10 +403,96 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
 
 end
 
+#=====================================
+Cost formulas shared by both Benders loops
+
+S, F, K: numbers of demand, gas price and weather scenarios. P, P_f, P_k: their probabilities
+(lengths S, F, K), so scenario (s, f, k) has probability P[s]·P_f[f]·P_k[k]. θ: S × F × K operating
+cost of every scenario. w: risk weight, 1 for expected cost only, 0 for CVaR only.
+=====================================#
+
+"""
+    scenario_objectives(outputs, S, F, K)
+
+The S × F × K array θ of operating costs, θ[s,f,k] = outputs[s,f,k]["SP objective"], from the
+subproblem results run_all_subproblems returns.
+"""
+scenario_objectives(outputs, S, F, K) = reshape([outputs[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
+
+"""
+    expected_cost(θ, P, P_f, P_k)
+
+Probability-weighted operating cost, the sum over (s, f, k) of P[s]·P_f[f]·P_k[k]·θ[s,f,k], with s
+varying fastest (the order the loops always summed in, so results are bit-identical).
+"""
+expected_cost(θ, P, P_f, P_k) = sum(P[s]*P_f[f]*P_k[k]*θ[s,f,k] for s in 1:size(θ, 1), f in 1:size(θ, 2), k in 1:size(θ, 3))
+
+"""
+    risk_weighted_cost(inv, ev, cvar, w)
+
+The master's cost objective, inv + w·ev + (1 - w)·cvar: investment cost plus the w-weighted
+blend of expected and CVaR operating cost. Summed as w·ev + (1 - w)·cvar + inv, the order the
+bounds always used.
+"""
+risk_weighted_cost(inv, ev, cvar, w) = w*ev + (1-w)*cvar + inv
+
+"""
+    master_lower_bound(output_mp, w, scale)
+
+Lower bound LB from a master solve (output_mp, from write_outputs): the master's cost objective
+at its solution, in units of `scale` dollars (settings["Scaling factor cost"]). With w < 1 that's
+risk_weighted_cost of its investment cost, expected cut estimate ("Expected alpha") and CVaR term;
+with w = 1 the CVaR term is left out.
+"""
+function master_lower_bound(output_mp, w, scale)
+    alpha_ev = output_mp["Expected alpha"]/scale
+    w < 1 || return alpha_ev + output_mp["Inv_cost"]/scale
+    return risk_weighted_cost(output_mp["Inv_cost"]/scale, alpha_ev, output_mp["CVaR term"]/scale, w)
+end
+
+"""
+    finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w)
+
+The work both Benders loops do once a solve has converged: re-solve the master MP (at risk weight
+w, run_planning_model), then solve every subproblem in SPs at that plan with the full payload
+(hourly results included, not just what the cuts need). With evaluation subproblems Eval_SPs
+(not `nothing`), the plan is also solved on those, and their results, operating-cost CVaR and
+expected value go in `results` as "SPs_eval", "CVaR_Eval" and "Expected Value Eval" (scenario
+probabilities from inputs["Full ... scenario probabilities"]). Sets results["MP"] (the master's
+outputs) and results["SPs"] (S × F × K subproblem results) and returns both.
+"""
+function finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w)
+    output_mp = run_planning_model(MP, settings, w)
+    sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+    results["MP"] = output_mp
+    results["SPs"] = sp_all_results
+    if Eval_SPs !== nothing
+        log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
+        outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+        (S_eval, F_eval, K_eval) = scenario_dims(Eval_SPs)
+        P_eval = inputs["Full Demand scenario probabilities"]
+        P_f_eval = inputs["Full Gas price scenario probabilities"]
+        P_k_eval = inputs["Full Weather scenario probabilities"]
+        θ_eval = scenario_objectives(outputs_sp_eval, S_eval, F_eval, K_eval)
+        results["SPs_eval"] = outputs_sp_eval
+        results["CVaR_Eval"] = compute_cvar(θ_eval, P_eval, P_f_eval, P_k_eval, settings["Value-at-Risk percent"])
+        results["Expected Value Eval"] = expected_cost(θ_eval, P_eval, P_f_eval, P_k_eval)
+    end
+    return output_mp, sp_all_results
+end
+
+"""
+    compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
+
+CVaR at tail fraction ψ = VaR_Percent of the S × F × K operating costs SP_obj: the probability-
+weighted mean of the worst ψ share of outcomes, with scenario (s, f, k) weighted P[s]·P_f[f]·P_k[k]
+(normalized to sum to 1). The scenario on the tail's boundary counts with the part of its
+probability that fits (_cvar_tail_weights_sorted).
+"""
 function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
-    alpha = VaR_Percent
-    if !(0.0 < alpha <= 1.0)
-        throw(ArgumentError("VaR_Percent must be in (0, 1]. Got $(alpha)."))
+    ψ = VaR_Percent # tail fraction: CVaR is the mean of the worst ψ share of outcomes
+    if !(0.0 < ψ <= 1.0)
+        throw(ArgumentError("VaR_Percent must be in (0, 1]. Got $(ψ)."))
     end
 
     # Flatten SP_obj and associated probabilities
@@ -481,7 +517,7 @@ function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
     # The tail rule itself lives in _cvar_tail_weights_sorted so GridFill
     # (src/model/sampling) uses exactly the same tail set; the sum below is taken
     # in the same (descending) order as before, so results are bit-for-bit unchanged.
-    sorted_indices, tail_weights = _cvar_tail_weights_sorted(sp_obj_flat, prob_flat, alpha)
+    sorted_indices, tail_weights = _cvar_tail_weights_sorted(sp_obj_flat, prob_flat, ψ)
     sp_obj_sorted = sp_obj_flat[sorted_indices]
 
     tail_weighted_sum = 0.0
@@ -490,19 +526,19 @@ function compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
         tail_weighted_sum += sp_obj_sorted[i] * tail_weights[i]
     end
 
-    return tail_weighted_sum / alpha
+    return tail_weighted_sum / ψ
 end
 
 # Tail weights behind compute_cvar: sort outcomes descending and take probability mass
-# greedily until alpha is used up (the boundary scenario gets a fractional weight).
+# greedily until ψ is used up (the boundary scenario gets a fractional weight).
 # Returns the sort order and the weight of each sorted outcome (zeros after the tail);
-# the weights sum to alpha. `prob_flat` must already be normalized.
-function _cvar_tail_weights_sorted(sp_obj_flat::AbstractVector, prob_flat::AbstractVector, alpha::Real)
+# the weights sum to ψ. `prob_flat` must already be normalized.
+function _cvar_tail_weights_sorted(sp_obj_flat::AbstractVector, prob_flat::AbstractVector, ψ::Real)
     sorted_indices = sortperm(sp_obj_flat; rev = true)
     prob_sorted = prob_flat[sorted_indices]
     weights = zeros(length(sp_obj_flat))
 
-    remaining_tail_mass = alpha
+    remaining_tail_mass = ψ
     for i in eachindex(prob_sorted)
         if remaining_tail_mass <= 1e-14
             break
@@ -514,39 +550,47 @@ function _cvar_tail_weights_sorted(sp_obj_flat::AbstractVector, prob_flat::Abstr
 end
 
 # Same tail weights, but returned in the ORIGINAL scenario order, so that
-# dot(w, θ) / alpha == compute_cvar(θ, ...) and dot(w, g) / alpha is the CVaR subgradient.
-function cvar_tail_weights(θ::AbstractVector, p::AbstractVector, alpha::Real)
+# dot(w, θ) / ψ == compute_cvar(θ, ...) and dot(w, g) / ψ is the CVaR subgradient.
+function cvar_tail_weights(θ::AbstractVector, p::AbstractVector, ψ::Real)
     p_norm = p ./ sum(p)
-    sorted_indices, weights_sorted = _cvar_tail_weights_sorted(θ, p_norm, alpha)
+    sorted_indices, weights_sorted = _cvar_tail_weights_sorted(θ, p_norm, ψ)
     weights = zeros(length(θ))
     weights[sorted_indices] = weights_sorted
     return weights
 end
 
-# solve_type is "Budget", "EV cap" or "CVaR cap" (the keys of Cut settings' "Prune window").
-# SPs (and Eval_SPs) are SubproblemSets; not annotated because worker_functions.jl is included after this file
-function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict, case_name::String; Eval_SPs = nothing, mapping = false, cut_pool = CutPool(settings), solve_type::String = "Budget", mga_vector::Int = 0)
+"""
+    mga_benders(inputs, settings, MP, SPs, budgets, case_name; Eval_SPs, mapping, cut_pool, solve_type, mga_vector)
+
+Solves an MGA problem by Benders decomposition: MP's objective is a capacity direction
+(set_objective_bendersMP!(MP, "Capacity", ...)) and `budgets` holds the budget constraints on cost
+already in MP (budget type => right-hand side, or for "Transformed" a Dict with "budget",
+"transform_cvar" and "transform_sys"; see add_budget_constraint_bendersMP).
+
+Each iteration solves the master, solves the subproblems at its plan and, per budget type, takes
+the budget's right-hand side as LB and the plan's cost under that type as UB (the smallest so far
+is kept, costs in units of settings["Scaling factor cost"]): gap = (UB - LB) / |LB|. The solve has
+converged when the largest gap is within "Budget convergence tolerance" of 0, or every gap is at most
+"Convergence tolerance" (for each budget, some plan evaluated so far is within it). Then the master is
+re-solved and its plan evaluated with the full payload (finish_converged_solve!); otherwise one cut
+per subproblem is added. "System_Weighted_CVaR" budgets use settings["Risk aversion weight"] as w.
+
+`Eval_SPs`, `mapping`, minimal_payload, `cut_pool` and `mga_vector` work as in benders_algorithm
+(here mapping is never switched off and regularization is not used). `solve_type` is "Budget", "EV
+cap" or "CVaR cap", the keys of Cut settings' "Prune window". Returns the results Dict.
+"""
+function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict, case_name::String;
+        Eval_SPs = nothing, mapping = false, cut_pool = CutPool(settings), solve_type::String = "Budget",
+        mga_vector::Int = 0)
     J_max = max_benders_iterations(settings)
     solve_start = time()
 
     # Initialize
-    settings["Search equilibria"] = false
     S = inputs["Number of demand scenarios"]
     F = inputs["Number of gas price scenarios"]
     K = inputs["Number of weather scenarios"]
-    G = inputs["Number of generation resources"]    
-    O =  inputs["Number of storage resources"]
-    R = G + O
-    T = inputs["Number of periods"]
-    L = inputs["Number of lines"]
 
-    if Eval_SPs !== nothing
-        log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
-        (S_eval, F_eval, K_eval) = scenario_dims(Eval_SPs)
-        P_eval = inputs["Full Demand scenario probabilities"]
-        P_f_eval = inputs["Full Gas price scenario probabilities"]
-        P_k_eval = inputs["Full Weather scenario probabilities"]
-    end
+    Eval_SPs === nothing || log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
 
 
     conv_tol = settings["Convergence tolerance"]
@@ -554,11 +598,9 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     line_expansion = []
     results = Dict{String, Any}()
     output_mp = Dict{String, Any}()
-    output_mp_unst = Dict{String, Any}()
 
 
     # Initializing new bound settings
-    LB_hist = []
     UB_hist = []
     time_MP_hist = []
     time_SP_hist = []
@@ -583,8 +625,8 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     P_f = inputs["Gas price scenario probabilities"]
     P_k = inputs["Weather scenario probabilities"]
     VaR_Percent = settings["Value-at-Risk percent"] 
+    scale = settings["Scaling factor cost"] # costs in the master are in units of this many $
     risk_aversion_weight = settings["Risk aversion weight"]
-    risk_aversion_flag = settings["Risk aversion flag"]
     expected_value = 0.0
     cvar_estimate = 0.0
     gap_hist = []
@@ -633,11 +675,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ 
         # Actual sps
         log_detail("Running economic dispatch sub-problems")
-        sp_obj_per_iter = zeros(S, F, K)
-        sp_all_results = Array{Any}(undef, S, F, K)
 
-
-        #set_capacity_parameters!(SPs, capacity_mix[j])
 
     
         time_sp = time()
@@ -645,9 +683,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         time_sp = time() - time_sp
         push!(time_SP_hist, time_sp)
 
-        sp_all_results = outputs_sp
-
-        sp_obj_per_iter = reshape([outputs_sp[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
+        sp_obj_per_iter = scenario_objectives(outputs_sp, S, F, K)
         
         # One cut per subproblem (scenario × time block); sp_obj_per_iter stays per scenario for the UB
         cut_terms = block_cut_terms(outputs_sp)
@@ -666,28 +702,30 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
 
         ============#
         # Make UB cost estimates based on current SP solutions
-        expected_value = sum(P[s]*P_f[f]*P_k[k]*sp_obj_per_iter[s,f,k] for s in 1:S, f in 1:F, k in 1:K)/settings["Scaling factor cost"] 
+        expected_value = expected_cost(sp_obj_per_iter, P, P_f, P_k)/scale
         cvar_estimate = 0.0
+        # Always true for a real SubproblemSet; kept for a possible single-scenario comparison case
         if isnothing(Eval_SPs) || all(scenario_dims(SPs) .>= (1,1,1))
-            cvar_estimate = compute_cvar(sp_obj_per_iter, P, P_f, P_k, VaR_Percent)/settings["Scaling factor cost"]
+            cvar_estimate = compute_cvar(sp_obj_per_iter, P, P_f, P_k, VaR_Percent)/scale
         end
 
 
-        # Build actual UBs based on risk aversion settings and budget types ---- supports multiple budget types at once, but will track the minimum UB across iterations for each type separately
+        # Build actual UBs based on risk aversion settings and budget types. Supports multiple budget
+        # types at once, tracking the minimum UB across iterations for each type separately
         for (i, budget_type) in enumerate(budget_types)
             if budget_type == "System_Expected"
-                UBs[i] = expected_value + output_mp["Inv_cost"]/settings["Scaling factor cost"]
+                UBs[i] = expected_value + output_mp["Inv_cost"]/scale
             elseif budget_type == "System_Weighted_CVaR"
-                UBs[i] = risk_aversion_weight*expected_value + (1-risk_aversion_weight)*cvar_estimate + output_mp["Inv_cost"]/settings["Scaling factor cost"]
+                UBs[i] = risk_weighted_cost(output_mp["Inv_cost"]/scale, expected_value, cvar_estimate, risk_aversion_weight)
             elseif budget_type == "CVaR"
                 UBs[i] = cvar_estimate
             elseif budget_type == "System_CVaR"
-                UBs[i] = cvar_estimate + output_mp["Inv_cost"]/settings["Scaling factor cost"]
+                UBs[i] = cvar_estimate + output_mp["Inv_cost"]/scale
             elseif budget_type == "Expected"
                 UBs[i] = expected_value
             elseif budget_type == "Transformed"
-                UBs[i] = budgets["Transformed"]["transform_cvar"]*cvar_estimate + budgets["Transformed"]["transform_sys"]*(expected_value + output_mp["Inv_cost"]/settings["Scaling factor cost"])
-                log_detail("Transformed UB: $(UBs[i]), CVaR: $(cvar_estimate), Expected: $(expected_value), Inv_cost: $(output_mp["Inv_cost"]/settings["Scaling factor cost"])")
+                UBs[i] = budgets["Transformed"]["transform_cvar"]*cvar_estimate + budgets["Transformed"]["transform_sys"]*(expected_value + output_mp["Inv_cost"]/scale)
+                log_detail("Transformed UB: $(UBs[i]), CVaR: $(cvar_estimate), Expected: $(expected_value), Inv_cost: $(output_mp["Inv_cost"]/scale)")
             else
                 error("Budget type $(budget_type) not recognized for UB calculation.")
             end
@@ -705,24 +743,23 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
 
         for (i, type) in enumerate(budget_types)
             gaps[i] = (min_UBs[i] - LBs[i])/abs(LBs[i])
-            log_detail("Budget type: $(type), Gap: $(round(gaps[i], digits=4) * 100)%, LB: $(round(LBs[i], digits=6)), UB: $(round(min_UBs[i], digits=6)), Time MP: $(round(time_mp; digits=2)) seconds, Time SP: $(round(time_sp; digits=2)) seconds")
+            log_detail("Budget type: $(type), Gap: $(round(gaps[i], digits=4) * 100)%, LB: $(round(LBs[i], digits=6)), " *
+                       "UB: $(round(min_UBs[i], digits=6)), Time MP: $(round(time_mp; digits=2)) seconds, Time SP: $(round(time_sp; digits=2)) seconds")
         end
         @info(iter_line(case_name, j; gap = [t => gaps[i] for (i, t) in enumerate(budget_types)], UB = [t => min_UBs[i] for (i, t) in enumerate(budget_types)],
                         time_mp = time_mp, time_sp = time_sp, sep = sep_hist[end], live = length(cut_pool.live)))
         push!(gap_hist, deepcopy(gaps))
-        #if maximum(abs.(gaps)) <= conv_tol
         if isapprox(maximum(gaps), 0; atol = settings["Budget convergence tolerance"]) || all(gaps .<= conv_tol)    
             log_detail("Convergence achieved with maximum percentage gap of $((maximum(gaps)) * 100)%")
             final_start = time()
-
-            output_mp = run_planning_model(MP, settings, risk_aversion_weight)
-            #set_capacity_parameters!(SPs, output_mp["Capacity"], output_mp["Line expansion"])
-            sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+            output_mp, sp_all_results = finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, risk_aversion_weight)
+            θ_final = scenario_objectives(sp_all_results, S, F, K)
+            ev_final, cvar_final = expected_cost(θ_final, P, P_f, P_k), compute_cvar(θ_final, P, P_f, P_k, VaR_Percent)
             if mapping 
                 all_outputs_mp[j] = output_mp
                 all_outputs_sp[j] = sp_all_results
-                evs[j] = sum(P[s]*P_f[f]*P_k[k]*sp_all_results[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K)
-                cvars[j] = compute_cvar(reshape([sp_all_results[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K)), P, P_f, P_k, VaR_Percent)
+                evs[j] = ev_final
+                cvars[j] = cvar_final
 
                 results["CVaR_hist"] = cvars[first_write:j]
                 results["Expected Value hist"] = evs[first_write:j]
@@ -732,50 +769,35 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             end
             results["Time MP hist"] = time_MP_hist
             results["Time SP hist"] = time_SP_hist
-            results["MP"] = output_mp
-            results["SPs"] = sp_all_results
-            results["Expected Value"] = expected_value*settings["Scaling factor cost"]
+            # From the final re-solve's subproblems, so they describe the plan in results["MP"]
+            # (the re-solve can land on a different plan than the last iterate's)
+            results["Expected Value"] = ev_final
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
             results["Line expansion per iteration"] = [round.(row; digits=2) for row in line_expansion]
-            results["CVaR"] = cvar_estimate*settings["Scaling factor cost"]
-            #results["Upper bounds"] = upper_bounds
-            #results["Lower bounds"] = lower_bounds
+            results["CVaR"] = cvar_final
             results["UB_hist"] = UB_hist
             results["Gaps"] = gap_hist
             results["Sep hist"] = sep_hist
             results["Live cuts at start"] = live_cuts_at_start
 
             log_detail("Gaps at convergence: $(gap_hist[end])")
-            
-
-            
-
-            # Evaluate MP sol on Eval SPs if needed
-            if Eval_SPs !== nothing
-                log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
-                #set_capacity_parameters!(Eval_SPs, output_mp["Capacity"], output_mp["Line expansion"])
-                outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
-                results["SPs_eval"] = outputs_sp_eval
-                results["CVaR_Eval"] = compute_cvar(reshape([outputs_sp_eval[s,f,k]["SP objective"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval], (S_eval, F_eval, K_eval)), P_eval, P_f_eval, P_k_eval, VaR_Percent)
-                results["Expected Value Eval"] = sum(P_eval[s]*P_f_eval[f]*P_k_eval[k]*outputs_sp_eval[s,f,k]["SP objective"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-            end
             results["Time final"] = time() - final_start
             break
         else
             if mapping && maximum(gaps) <= settings["Mapping settings"]["Mapping gap threshold"]
                 all_outputs_sp[j] = outputs_sp
-                cvars[j] = cvar_estimate*settings["Scaling factor cost"]
-                evs[j] = expected_value*settings["Scaling factor cost"]
+                cvars[j] = cvar_estimate*scale
+                evs[j] = expected_value*scale
                 all_outputs_mp[j] = output_mp
 
                 if indicator_written == false
-                    #@info("Gap $(maximum(gaps)*100)% is within mapping threshold; will save iteration data and turn off regularization for feasible space mapping starting next iteration.")
                     indicator_written = true
                     first_write = j
                 end
             end
 
-            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual, capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
+            add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual,
+                                                     capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
             log_detail("Running investment problem")
             time_mp = time()
             output_mp, sep = separate!(cut_pool, MP, settings, risk_aversion_weight)

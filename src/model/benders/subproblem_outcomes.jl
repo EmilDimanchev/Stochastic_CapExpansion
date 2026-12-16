@@ -24,8 +24,10 @@ const OUTCOME_METRICS = (
     (name = "emissions",      units = "t",     description = "CO2 emitted by the zone's generators"),
     (name = "net_imports",    units = "MWh",   description = "Net energy received over transmission lines. Sums over zones to 0."))
 
+# The metric names, in column order
 outcome_names() = [m.name for m in OUTCOME_METRICS]
 
+# The column of `metric` in zonal_outcomes' matrix (its row in OUTCOME_METRICS)
 function outcome_column(metric::AbstractString)
     column = findfirst(m -> m.name == metric, OUTCOME_METRICS)
     column === nothing && error("Unknown outcome metric \"$metric\"; use one of $(outcome_names()).")

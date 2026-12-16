@@ -39,12 +39,13 @@ mutable struct CutBank{V<:AbstractVector{Float64}, M<:AbstractMatrix{Float64}}
     n_blocks::Int                  # B; there are S·B groups, g = s + (b−1)·S
 end
 
+# A one-block bank from per-scenario intercepts and gradients, or an empty bank of S·n_blocks groups in d capacities
 CutBank(a::Vector{Vector{Float64}}, G::Vector{<:AbstractMatrix}) = CutBank(a, Vector{Matrix{Float64}}(G), 1)
 CutBank(S::Int, d::Int; n_blocks::Int = 1) = CutBank([Float64[] for _ in 1:S*n_blocks], [zeros(d, 0) for _ in 1:S*n_blocks], n_blocks)
 
-n_cuts(cb::CutBank) = sum(length, cb.a)
-n_scenarios(cb::CutBank) = length(cb.a) ÷ cb.n_blocks
-cut_dimension(cb::CutBank) = size(cb.G[1], 1)
+n_cuts(cb::CutBank) = sum(length, cb.a)                    # over all groups
+n_scenarios(cb::CutBank) = length(cb.a) ÷ cb.n_blocks      # S
+cut_dimension(cb::CutBank) = size(cb.G[1], 1)              # d, the number of capacities
 
 #---- One copy of a cut bank for every worker on this machine ------------------------------
 # Sending a CutBank to each worker copies it once per worker: at 16 zones the pruned GridFill
@@ -76,6 +77,7 @@ function SharedCutBank(cb::CutBank, keep::AbstractVector, pids::AbstractVector{<
     return SharedCutBank(a, G, offsets, cb.n_blocks)
 end
 
+# Every cut of cb, in shared memory for `pids`
 SharedCutBank(cb::CutBank, pids::AbstractVector{<:Integer}) = SharedCutBank(cb, [eachindex(a) for a in cb.a], pids)
 
 n_cuts(sb::SharedCutBank) = sb.offsets[end]
@@ -198,6 +200,7 @@ source_id!(ids::Dict{String,Int}, t::CutTable, label::AbstractString) =
         length(t.sources)
     end
 
+# Source label => its index in t.sources
 source_ids(t::CutTable) = Dict(label => i for (i, label) in enumerate(t.sources))
 
 # Appends cuts from pool_optimality_cuts (group, a, g, name), in their order. Each group's new slopes
@@ -236,6 +239,7 @@ end
 # A FinalSolve whose cuts are in a CutTable can have its βb freed (release_block_gradients!). It is
 # then 0 × 0, unlike the d × 0 of a solve that never had gradients, so it can't be added twice.
 gradients_released(fs) = size(fs.βb) == (0, 0) && !isempty(fs.θb)
+# Frees fs.βb (see gradients_released)
 release_block_gradients!(fs) = (fs.βb = zeros(0, 0); fs)
 
 # One cut per subproblem for each solve with gradients whose subproblems all solved, in order,
@@ -286,6 +290,7 @@ function group_cut_values(cb::CutBank, X::AbstractMatrix)
     l = fill(-Inf, length(cb.a), size(X, 2))
     for g in eachindex(cb.a)
         isempty(cb.a[g]) && continue
+        # a .+ Gᵀ X is n_g × m: every cut of group g at every point; the column max is the group's floor
         l[g, :] = vec(maximum(cb.a[g] .+ cb.G[g]' * X; dims = 1))
     end
     return l
@@ -322,6 +327,7 @@ function subset_cuts(cb::CutBank, keep::AbstractVector)
     return out
 end
 
+# A bank with cb's groups and dimension but no cuts
 empty_cut_bank(cb::CutBank) = CutBank(n_scenarios(cb), cut_dimension(cb); n_blocks = cb.n_blocks)
 
 const ACTIVE_CUT_CHUNK = 500    # reference points evaluated at once: bounds the n_cuts × chunk buffer

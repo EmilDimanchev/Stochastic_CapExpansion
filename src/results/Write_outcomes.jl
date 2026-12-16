@@ -65,6 +65,7 @@ mutable struct OutcomeWriter
     n_parts::Int
 end
 
+# Where the writer's part files (one per flush) go until finish_outcomes! joins them
 parts_folder(writer::OutcomeWriter) = joinpath(writer.folder, writer.stem * "_parts")
 
 # A writer, or nothing with "Export outcomes" off. Every function below accepts nothing and does
@@ -150,11 +151,14 @@ function create_plan_dataset(file, name::AbstractString, T::Type, dims::Tuple)
     return HDF5.create_dataset(file, name, HDF5.datatype(T), HDF5.dataspace(dims); chunk = chunk, shuffle = true, deflate = 4)
 end
 
+# Stores a metric's units and description (from OUTCOME_METRICS) as attributes of its dataset
 function describe_metric!(dataset, metric)
     HDF5.attributes(dataset)["units"] = metric.units
     HDF5.attributes(dataset)["description"] = metric.description
 end
 
+# Writes the buffered plans to one part file at `path`: their ids, ok flags and capacities, every
+# metric by zone (zones × scenarios × plans) and its expectation over scenarios, and generation
 function write_outcome_part(path::AbstractString, writer::OutcomeWriter)
     plans = writer.buffer
     p = scenario_probabilities(writer.inputs)

@@ -2,134 +2,6 @@ export run_planning_model, build_planning_model, add_optimality_cuts!
 
 #=====================================
 
-Base function (Out of date, but keeping for reference)
-
-=====================================#
-
-function run_planning_model(inputs, settings, SP_obj_list, SP_dual_list, x_prev)
-    # Model
-    MP = Model(Gurobi.Optimizer)
-    set_silent(MP)
-    set_optimizer_attribute(MP, "OptimalityTol", 1e-5)
-    set_optimizer_attribute(MP, "FeasibilityTol", 1e-5)
-    set_optimizer_attribute(MP, "Crossover", 0) # use automatic crossover
-    
-    # Sets and flags
-    risk_aversion_flag = settings["Risk aversion flag"]
-    risk_aversion_weight = settings["Risk aversion weight"]
-
-    cost_inv = inputs["Investment costs"]
-    P = inputs["Demand scenario probabilities"]
-    P_f = inputs["Gas price scenario probabilities"]
-    P_k = inputs["Weather scenario probabilities"]
-
-    scaling_factor_cost = settings["Scaling factor cost"]
-    cost_inv = cost_inv./scaling_factor_cost
-    capex_line = inputs["CAPEX per MW"]./scaling_factor_cost
-
-    # ~~~
-    # Build model
-    # ~~~
-
-    # Sets
-    J = length(SP_obj_list)
-    S = size(P)[1] # number of demand scenarios
-    F = size(P_f)[1] # number of gas price scenarios
-    K = size(P_k)[1] # number of weather scenarios
-    G = inputs["Number of generation resources"]
-    O =  inputs["Number of storage resources"]
-    L = inputs["Number of lines"]
-    R = G + O
-
-
-    # ~~~
-    # Parameters
-    # ~~~
-
-    if risk_aversion_flag
-        # CVaR parameters
-        Ψ = settings["Value-at-Risk percent"] 
-        Ω = risk_aversion_weight
-    else
-        Ω = 1
-    end
-    
-    # set_optimizer_attribute(MP, "OutputFlag", 0)
-
-    # ~~~~
-    # Load inputs
-    # ~~~
-
-    SP_obj = reduce((a, b) -> cat(a, b; dims=4), SP_obj_list)
-    SP_dual = reduce((a, b) -> cat(a, b; dims=5), SP_dual_list)
-
-    
-    SP_obj = SP_obj./scaling_factor_cost
-    SP_dual = SP_dual./scaling_factor_cost
-    x_ub = 1e6
-
-    # ~~~
-    # Model formulation
-    # ~~~
-
-    # Capacity
-    @variable(MP, x[r in 1:R] >= 0) # Capacity, MW
-    @constraint(MP, max_capacity[r in 1:R], x[r] <= x_ub)
-    @variable(MP, x_line[l in 1:L] >= 0) # Transmission line expansion, MW
-    @constraint(MP, max_line_expansion[l in 1:L], x_line[l] <= inputs["Max expansion"][l])
-
-    # Cuts
-    @variable(MP, alpha[s in 1:S, f in 1:F, k in 1:K] >= 0)
-
-    if risk_aversion_flag
-        # Auxiliary varliables for CVaR
-        @variable(MP, u[s in 1:S, f in 1:F, k in 1:K] >= 0) # loss relative to VaR, $/MW
-        @variable(MP, ζ) # VaR variable, $/MW
-        @constraint(MP, cvar_tail[s in 1:S, f in 1:F, k in 1:K, j in 1:J], MP[:u][s,f,k] >= SP_obj[s,f,k,j] + sum(SP_dual[r,s,f,k,j]*(MP[:x][r]-x_prev[j][r]) for r in 1:R) - MP[:ζ])
-    end
-        # @constraint(MP, cvar_tail[s in 1:S, f in 1:F, k in 1:K], u[s,f,k] >= sum(t_weights[t]*g[r,t,s,f,k]*cost_var[r,f] for r in 1:G) + sum(t_weights[t]*eNSE_Cost[t,s,f,k] for t in 1:T) + sum(cost_inv[r]*x[r] for r in 1:R) - ζ)
-    
-
-
-   
-    @constraint(MP, optimality_cuts[s in 1:S, f in 1:F, k in 1:K, j in 1:J], MP[:alpha][s,f,k] >= SP_obj[s,f,k,j] + sum(SP_dual[r,s,f,k,j]*(MP[:x][r]-x_prev[j][r]) for r in 1:R))
-
-
-    # ~~~
-    # Objective function
-    # ~~~ 
-
-    if risk_aversion_flag
-        @objective(MP, Min, sum(x[r]*cost_inv[r] for r in 1:R) + Ω*sum(P[s]*P_f[f]*P_k[k]*alpha[s,f,k] for s in 1:S, f in 1:F, k in 1:K) + (1-Ω)*(ζ + 1/Ψ*sum(P[s]*P_f[f]*P_k[k]*u[s,f,k] for s in 1:S, f in 1:F, k in 1:K)))
-    else
-        @objective(MP, Min, sum(x[r]*cost_inv[r] for r in 1:R) + sum(P[s]*P_f[f]*P_k[k]*alpha[s,f,k] for s in 1:S, f in 1:F, k in 1:K))
-    end
-
-
-    optimize!(MP)
-
-    # Write outputs
-    output = Dict{String, Any}()
-    output["Planning objective"] = objective_value(MP).*scaling_factor_cost
-    output["Capacity"] = value.(x)
-    output["Alpha"] = value.(alpha).*scaling_factor_cost
-    output["Contract volume"] = 0
-    output["Contract price"] = 0
-    
-    # Record results from the linearization or not
-    if risk_aversion_flag
-        output["CVaR Loss"] = value.(u).*scaling_factor_cost
-        output["VaR"] = value(ζ)*scaling_factor_cost
-    else
-        output["CVaR Loss"] = zeros(S)
-        output["VaR"] = 0
-    end
-
-    return output
-end
-
-#=====================================
-
 Constructors
 
 =====================================#
@@ -167,7 +39,6 @@ function build_planning_model(inputs, settings; risk_aversion_weight = 0.5)
     # ~~~
 
     # Sets
-    #J = length(SP_obj_list)
     S = size(P)[1] # number of demand scenarios
     F = size(P_f)[1] # number of gas price scenarios
     K = size(P_k)[1] # number of weather scenarios
@@ -247,9 +118,6 @@ end
 objective_risk_weight(MP::Model) = get(MP.ext, :objective_risk_weight, nothing)
 
 function add_risk_terms!(MP::Model, inputs, settings)
-    # Sets and flags
-    #risk_aversion_weight = #settings["Risk aversion weight"]
-
     P = inputs["Demand scenario probabilities"]
     P_f = inputs["Gas price scenario probabilities"]
     P_k = inputs["Weather scenario probabilities"]
@@ -261,7 +129,7 @@ function add_risk_terms!(MP::Model, inputs, settings)
     # CVaR parameters
     Ψ = settings["Value-at-Risk percent"] 
 
-    # Auxiliary varliables for CVaR
+    # Auxiliary variables for CVaR
     @variable(MP, u[s in 1:S, f in 1:F, k in 1:K] >= 0) # loss relative to VaR, $/MW
     @variable(MP, ζ) # VaR variable, $/MW
     
@@ -272,7 +140,6 @@ function add_risk_terms!(MP::Model, inputs, settings)
     
     # Accounting for risk in the objective function
     @expression(MP, cvar_term, ζ + 1/Ψ*sum(P[s]*P_f[f]*P_k[k]*u[s,f,k] for s in 1:S, f in 1:F, k in 1:K))
-    #@expression(MP, risk_adjusted_sys_cost, MP[:inv_cost] + Ω*MP[:expected_alpha] + (1-Ω)*MP[:cvar_term])
 
 end
 
@@ -296,7 +163,11 @@ function add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_li
     # cache them (name => ConstraintRef) instead of later paying for constraint_by_name,
     # which forces MathOptInterface to rebuild its entire name index (see CutPool).
     new_cut_refs = Dict{String, ConstraintRef}()
-    opt_cuts = @constraint(MP, [s in 1:S, f in 1:F, k in 1:K, b in 1:B], coeffs[s,f,k,b]*MP[:alpha][s,f,k,b] >= SP_obj[s,f,k,b] + sum(cap_dual[r,s,f,k,b]*(MP[:x][r]-x_prev[r]) for r in 1:R) + sum(line_dual[l,s,f,k,b]*(MP[:x_line][l]-x_prev_line[l]) for l in 1:L), base_name = "optimality_cut_"*case*"_"*string(iteration)*"_")
+    opt_cuts = @constraint(MP, [s in 1:S, f in 1:F, k in 1:K, b in 1:B],
+                           coeffs[s,f,k,b]*MP[:alpha][s,f,k,b] >= SP_obj[s,f,k,b]
+                                                                  + sum(cap_dual[r,s,f,k,b]*(MP[:x][r]-x_prev[r]) for r in 1:R)
+                                                                  + sum(line_dual[l,s,f,k,b]*(MP[:x_line][l]-x_prev_line[l]) for l in 1:L),
+                           base_name = "optimality_cut_"*case*"_"*string(iteration)*"_")
     for con in opt_cuts
         new_cut_refs[name(con)] = con
     end
@@ -309,14 +180,29 @@ Runner
 
 =====================================#
 
-# Multiple dispatch run_planning_model with and without SP outputs for cuts
+# The constraints of an infeasible MP that its solver's conflict analysis (IIS, compute_conflict!)
+# puts in the conflict. Throws whatever compute_conflict! throws for a solver without one.
+function conflicting_constraints(MP)
+    compute_conflict!(MP)
+    conflicts = ConstraintRef[]
+    for (F, S) in list_of_constraint_types(MP)
+        for con in all_constraints(MP, F, S)
+            if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
+                push!(conflicts, con)
+            end
+        end
+    end
+    return conflicts
+end
+
+# Solves the master as it stands and returns its outputs (write_outputs); errors if it can't be solved
 function run_planning_model(MP, settings, risk_aversion_weight)
     restore_master_basis!(MP) # no-op unless a level-set pass saved one
     optimize!(MP)
     _log_solver_work!("MP", MP, settings)
     if termination_status(MP) != MOI.OPTIMAL
-        # One verbose retry. Its result is used if it solves: dropping it used to leave an empty
-        # output and a KeyError downstream ("Expected alpha", 16-zone run, Nov 2026).
+        # One verbose retry, whose result is used if it solves; otherwise there'd be no output and the
+        # loop would fail later on a missing key (e.g. "Expected alpha").
         @warn("Model did not solve to optimality. Status: ", termination_status(MP))
         unset_silent(MP)
         optimize!(MP)
@@ -327,16 +213,7 @@ function run_planning_model(MP, settings, risk_aversion_weight)
     end
     if termination_status(MP) == MOI.INFEASIBLE_OR_UNBOUNDED || termination_status(MP) == MOI.INFEASIBLE
         @warn("Model did not solve to optimality. Status: ", termination_status(MP), "Conflicting constraints: ")
-        compute_conflict!(MP)
-        list_of_conflicting_constraints = ConstraintRef[];
-        for (F, S) in list_of_constraint_types(MP)
-            for con in all_constraints(MP, F, S)
-                if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                    push!(list_of_conflicting_constraints, con)
-                end
-            end
-        end
-        show_conflicts(list_of_conflicting_constraints)
+        show_conflicts(conflicting_constraints(MP))
         error("Model infeasible. See conflicting constraints above.")
     end
     termination_status(MP) == MOI.OPTIMAL || error("Master problem did not solve to optimality, even on the retry. Status: $(termination_status(MP))")
@@ -352,39 +229,8 @@ Regularization functions
 
 =====================================#
 
-function adjust_gamma(prev_UB, UBnew, LB, gamma)
-    Ia = prev_UB - UBnew;
-	Ip = prev_UB - LB-gamma*(prev_UB-LB);
-	ω = 0.5;
-	η₁ = 0.1;
-	η₂ = 0.9;
-    max_gamma = 0.75
-    min_gamma = 0.05 # keeps the level-set band from shrinking to a numerically fragile sliver
-	if Ia>=0 && Ip>0
-
-		r = Ia/Ip
-
-		if r <=η₁
-			#bad iteration: there wasn't enough improvement, we increase γ because we are less confident in the piecewise approximation in the master model
-			gamma = gamma/ω;
-		elseif η₁ <= r <= η₂
-			#okish iteration
-			#do nothing
-		else
-			#good iteration, we are feeling confident in the piecewise approximation in the master model and so we reduce γ
-			gamma = gamma*ω;
-		end
-        gamma = clamp(gamma, min_gamma, max_gamma)
-
-	else
-		#do nothing
-	end
-    return gamma
-end
-
-
-# The HiGHS options every ordinary master solve uses. The level-set and QTR solves swap the
-# optimizer out and back, and set_optimizer drops every attribute, so they restore from here.
+# The HiGHS options every ordinary master solve uses. The level-set solve swaps the optimizer out
+# and back, and set_optimizer drops every attribute, so it restores from here.
 master_highs_optimizer() = optimizer_with_attributes(HiGHS.Optimizer, "solver" => "choose", "run_crossover" => "off",
     "primal_feasibility_tolerance" => 1e-3, "optimality_tolerance" => 1e-3, "user_bound_scale" => -6)
 
@@ -477,24 +323,21 @@ function restore_master_basis!(MP)
     return nothing
 end
 
+# Where the level-set row sits between the bounds: eObj <= LB + LEVEL_SET_GAMMA·(UB - LB). 0.5 is the
+# midpoint. level_set_regularization uses this, not the gamma it is passed.
+const LEVEL_SET_GAMMA = 0.5
+
 function level_set_regularization(MP, UB, LB, gamma, settings)
-    gamma = 0.5
+    gamma = LEVEL_SET_GAMMA
     add_level_set_row!(MP, LB + gamma*(UB-LB))
 
     if settings["Solver"] == "HiGHS"
+        # Clarabel, a true interior-point solver, for this solve only. Its objective is degenerate
+        # (Min 0 subject to the tight eObj cap), and HiGHS's IPM without crossover (the master's
+        # setting, master_highs_optimizer) has reported INFEASIBLE on it with no conflicting
+        # constraints, i.e. falsely. Turning HiGHS crossover on (with presolve off) for this solve
+        # was tried and dropped: the level set needs an interior point, not a vertex.
         set_optimizer(MP, () -> Clarabel.Optimizer())
-        #set_optimizer(MP, Ipopt.Optimizer)
-        #set_optimizer_attribute(MP, "solver", "ipm")
-        # Crossover is left off for every other solve in this algorithm (see
-        # build_planning_model), so master solves are IPM-only, non-vertex points. That's
-        # fine for a plain min-cost solve, but this level-set solve has a degenerate
-        # objective (Min 0.0) subject to a tight eObj cap, which is exactly the shape of
-        # LP HiGHS's IPM-without-crossover has been observed to spuriously report
-        # INFEASIBLE on (confirmed via compute_conflict! finding zero conflicting
-        # constraints when this happens - i.e. not a real infeasibility). Turning
-        # crossover on for just this solve gets an exact vertex/basic solution instead.
-        #set_optimizer_attribute(MP, "run_crossover", "on")
-        #set_optimizer_attribute(MP, "presolve", "off")
         set_silent(MP)
     elseif settings["Solver"] == "Gurobi"
         # Barrier, without the warm start. With LPWarmStart = 2 and a basis left by the previous
@@ -505,7 +348,6 @@ function level_set_regularization(MP, UB, LB, gamma, settings)
         # restored after the solve.
         set_gurobi_attributes!(MP, level_set_gurobi_attributes(settings))
     end
-    #unset_silent(MP)
     @objective(MP, Min, 0.0)
     log_phase("level-set solve")
     optimize!(MP)
@@ -525,22 +367,15 @@ function level_set_regularization(MP, UB, LB, gamma, settings)
         optimize!(MP)
     end
     if infeasible
-        list_of_conflicting_constraints = ConstraintRef[];
         # The level-set solve runs on Clarabel when Solver == "HiGHS", which doesn't implement
         # compute_conflict!. Treat that as "no conflict identified" (the fallback branch below)
         # instead of crashing the whole run on a diagnostic.
-        try
-            compute_conflict!(MP)
-            for (F, S) in list_of_constraint_types(MP)
-                for con in all_constraints(MP, F, S)
-                    if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                        push!(list_of_conflicting_constraints, con)
-                    end
-                end
-            end
+        list_of_conflicting_constraints = try
+            conflicting_constraints(MP)
         catch e
             e isa ArgumentError || rethrow()
             @warn("Conflict analysis unavailable for the current optimizer: $(sprint(showerror, e))")
+            ConstraintRef[]
         end
         if isempty(list_of_conflicting_constraints)
             @warn("Level-set solve reported infeasible with no conflicting constraints identified - treating as a numerical solver failure rather than a real infeasibility, and falling back to the unstabilized solution for this iteration.")
@@ -572,72 +407,6 @@ function level_set_regularization(MP, UB, LB, gamma, settings)
 
 end
 
-# Quadratic trust region regularization
-# per https://www.sciencedirect.com/science/article/pii/S0377221719303617
-function qtr_regularization(MP, stab_cent_cap, stab_cent_line, gamma_qtr, settings)
-    # Sets
-    R = length(MP[:x])
-    L = length(MP[:x_line])
-    log_detail("Adding trust region constraint with gamma: $gamma_qtr")
-    if settings["Solver"] == "HiGHS"
-        set_silent(MP)
-        set_optimizer(MP, Ipopt.Optimizer)
-    end
-
-    @constraint(MP, cTrust_region, sum((MP[:x][r]-stab_cent_cap[r])^2 for r in 1:R) + sum((MP[:x_line][l]-stab_cent_line[l])^2 for l in 1:L) <= gamma_qtr)
-    
-    optimize!(MP)
-
-    if termination_status(MP) != MOI.OPTIMAL
-        #@warn("Model did not solve to optimality. Status: ", termination_status(MP))
-    end
-    if termination_status(MP) == MOI.INFEASIBLE
-        @warn("Model did not solve to optimality. Status: ", termination_status(MP))
-        compute_conflict!(MP)
-        list_of_conflicting_constraints = ConstraintRef[];
-        for (F, S) in list_of_constraint_types(MP)
-            for con in all_constraints(MP, F, S)
-                if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                    push!(list_of_conflicting_constraints, con)
-                end
-            end
-        end
-        show_conflicts(list_of_conflicting_constraints)
-        error("Model infeasible. See conflicting constraints above.")
-    end
-    
-    # Write outputs
-    output = write_outputs(MP, settings)
-
-    delete(MP,MP[:cTrust_region])
-    unregister(MP,:cTrust_region)
-    if settings["Solver"] == "HiGHS"
-        # Only HiGHS was swapped away (to Ipopt, above - HiGHS has no QCQP support), so
-        # only it needs restoring here; the Gurobi branch never left build_planning_model's
-        # optimizer instance, and unconditionally rebuilding it (the prior behavior) threw
-        # away Gurobi's warm-start state for no reason. Restore the same attributes
-        # build_planning_model uses, not a bare HiGHS.Optimizer with no attributes at all.
-        set_optimizer(MP, master_highs_optimizer())
-    end
-    return output
-end
-
-
-function set_gamma_qtr(gamma_qtr, phi, U_unst, U_prev, x_vector)
-    phi_min = 0.1
-    kappa = 0.5
-    if abs(1- (U_unst/U_prev)) < 0.01
-        phi = min(phi_min, kappa*phi)
-    end
-
-    gamma_qtr = phi^2 * norm(x_vector, 1)^2
-
-    return gamma_qtr, phi
-end
-
-
-
-
 #=====================================
 
 Outputs
@@ -653,8 +422,6 @@ function write_outputs(MP, settings; risk_aversion_weight=0.5)
     output["Line expansion"] = value.(MP[:x_line])
     output["Alpha"] = value.(MP[:scenario_alpha]).*scaling_factor_cost   # per scenario (sum over blocks)
     output["Block alpha"] = value.(MP[:alpha]).*scaling_factor_cost      # S × F × K × B
-    output["Contract volume"] = 0
-    output["Contract price"] = 0
     output["Inv_cost"] = value(MP[:inv_cost])*scaling_factor_cost
     output["Expected alpha"] = value(MP[:expected_alpha])*scaling_factor_cost
     output["Expected System Cost"] = value.(MP[:exp_sys_cost])*scaling_factor_cost
@@ -666,7 +433,8 @@ function write_outputs(MP, settings; risk_aversion_weight=0.5)
         output["CVaR Loss"] = value.(MP[:u]).*scaling_factor_cost
         output["VaR"] = value.(MP[:ζ]).*scaling_factor_cost
         output["CVaR term"] = value(MP[:cvar_term])*scaling_factor_cost
-        output["Risk adjusted system cost"] = (value(MP[:inv_cost]) + risk_aversion_weight*value(MP[:expected_alpha]) + (1 - risk_aversion_weight)*value(MP[:cvar_term]))*scaling_factor_cost
+        output["Risk adjusted system cost"] = (value(MP[:inv_cost]) + risk_aversion_weight*value(MP[:expected_alpha])
+                                               + (1 - risk_aversion_weight)*value(MP[:cvar_term]))*scaling_factor_cost
     else
         output["CVaR Loss"] = 0
         output["VaR"] = 0
@@ -712,7 +480,7 @@ function set_objective_bendersMP!(model, objective_type::String, inputs, setting
         delete!(model.ext, :objective_risk_weight)
         log_detail("Objective set to minimize capacity expression: $(objective_function(model))")
     else
-        error("Unsupported objective type. Please choose from 'Expectation', 'Weighted CVaR', or 'Capacity'.")
+        error("Unsupported objective type \"$objective_type\". Choose \"System_Expected\", \"System_Weighted_CVaR\" or \"Capacity\".")
     end
 end
 
@@ -720,82 +488,80 @@ end
 
 
 
-function add_budget_constraint_bendersMP(model::Model, budget::Float64, budget_type::String, existing_budgets::Dict; risk_aversion::Float64 = -1.0, extreme_values::Dict = Dict(), constraint_dict::Dict = Dict())
-    budget_added = Symbol[]
-    if budget_type == "Investment"
-        new_budget = @constraint(model, c_budget_inv, model[:inv_cost] <= budget)
-        push!(budget_added, :c_budget_inv)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "Expected"
-        new_budget = @constraint(model, c_budget_exp, model[:expected_alpha] <= budget)
-        push!(budget_added, :c_budget_exp)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "CVaR"
-        if !haskey(model, :u) || !haskey(model, :cvar_term)
-            log_detail("Initializing risk terms for Weighted CVaR objective.")
-            add_risk_terms!(model, inputs, settings)
-        end
-        new_budget = @constraint(model, c_budget_cvar, model[:cvar_term] <= budget)
-        push!(budget_added, :c_budget_cvar)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "System_CVaR"
-        haskey(model, :cvar_term) || error("Cannot run System_CVaR budget constraint without risk terms. Please initialize risk terms first.")
-        new_budget = @constraint(model, c_budget_inv_cvar, model[:inv_cost] + model[:cvar_term] <= budget)
-        push!(budget_added, :c_budget_inv_cvar)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "System_Expected"
-        new_budget = @constraint(model, c_budget_sys_exp, model[:exp_sys_cost] <= budget)
-        push!(budget_added, :c_budget_sys_exp)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "System_Weighted_CVaR"
-        if risk_aversion < 0 || risk_aversion > 1
-            error("For System_CVaR budget constraint, please provide a valid risk aversion weight between 0 and 1.")
-        end
-        if !haskey(model, :u) || !haskey(model, :cvar_term)
-            log_detail("Initializing risk terms for Weighted CVaR objective.")
-            add_risk_terms!(model, inputs, settings)
-        end
-        new_budget = @constraint(model, c_budget_sys_cvar, model[:inv_cost] + (risk_aversion)*model[:expected_alpha] + (1-risk_aversion)*model[:cvar_term]<= budget)
-        push!(budget_added, :c_budget_sys_cvar)
-        existing_budgets[budget_type] = budget
-        constraint_dict[budget_type] = new_budget
-    elseif budget_type == "Transformed"
-        if !haskey(model, :u) || !haskey(model, :cvar_term)
-            error("Cannot run Transformed budget constraint without risk terms. Please initialize risk terms first.")
-        end
+# Budget type => the constraint add_budget_constraint_bendersMP adds for it: its name in MP, whether
+# it needs the CVaR terms (add_risk_terms!), and its left-hand side `lhs(MP, p)`, a cost expression
+# of MP (in units of settings["Scaling factor cost"]). p holds the budget's parameters: w, the risk
+# weight of "System_Weighted_CVaR", and transform_sys / transform_cvar, the "Transformed" weights.
+#   Investment            inv                       System_Expected       inv + E[α]
+#   Expected              E[α]                      System_CVaR           inv + CVaR term
+#   CVaR                  CVaR term                 System_Weighted_CVaR  inv + w·E[α] + (1 - w)·CVaR term
+#   Transformed           transform_sys·(inv + E[α]) + transform_cvar·CVaR term
+# E[α] is the expected cut estimate of operating cost (expected_alpha), inv the investment cost.
+const BUDGET_CONSTRAINTS = Dict(
+    "Investment"           => (name = :c_budget_inv,         needs_risk_terms = false, lhs = (MP, p) -> MP[:inv_cost]),
+    "Expected"             => (name = :c_budget_exp,         needs_risk_terms = false, lhs = (MP, p) -> MP[:expected_alpha]),
+    "CVaR"                 => (name = :c_budget_cvar,        needs_risk_terms = true,  lhs = (MP, p) -> MP[:cvar_term]),
+    "System_CVaR"          => (name = :c_budget_inv_cvar,    needs_risk_terms = true,  lhs = (MP, p) -> MP[:inv_cost] + MP[:cvar_term]),
+    "System_Expected"      => (name = :c_budget_sys_exp,     needs_risk_terms = false, lhs = (MP, p) -> MP[:exp_sys_cost]),
+    "System_Weighted_CVaR" => (name = :c_budget_sys_cvar,    needs_risk_terms = true,  lhs = (MP, p) -> MP[:inv_cost] + (p.w)*MP[:expected_alpha] + (1-p.w)*MP[:cvar_term]),
+    "Transformed"          => (name = :c_budget_transformed, needs_risk_terms = true,  lhs = (MP, p) -> p.transform_sys*(MP[:exp_sys_cost]) + p.transform_cvar*(MP[:cvar_term])),
+)
+
+const BUDGET_TYPE_LIST = "'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'"
+
+budget_constraint(budget_type::String) = get(BUDGET_CONSTRAINTS, budget_type) do
+    error("Unsupported budget type $(repr(budget_type)). Please choose from $BUDGET_TYPE_LIST.")
+end
+
+"""
+    add_budget_constraint_bendersMP(model, budget, budget_type, existing_budgets; risk_aversion, extreme_values, constraint_dict)
+
+Adds the budget constraint lhs <= budget for `budget_type` to the master `model` (BUDGET_CONSTRAINTS
+gives its name and left-hand side) and records it: existing_budgets[budget_type] is the right-hand side
+(for "Transformed", a Dict with "budget", "transform_cvar" and "transform_sys"), constraint_dict[budget_type]
+the ConstraintRef. `risk_aversion` is w for "System_Weighted_CVaR" (in [0, 1]). For "Transformed",
+`extreme_values` holds the anchors' costs (risk weight => Dict with "CVaR" and "System Expected"), and
+the weights normalize each axis by the spread between the w = 1 and w = 0 anchors:
+transform_cvar = 1 / (CVaR(w=1) - CVaR(w=0)), transform_sys = 1 / (SysEV(w=0) - SysEV(w=1)).
+Types that need the CVaR terms error if the master doesn't have them. Returns (existing_budgets, constraint_dict).
+"""
+function add_budget_constraint_bendersMP(model::Model, budget::Float64, budget_type::String,
+        existing_budgets::Dict;
+        risk_aversion::Float64 = -1.0, extreme_values::Dict = Dict(), constraint_dict::Dict = Dict())
+    spec = budget_constraint(budget_type)
+    if budget_type == "System_Weighted_CVaR" && (risk_aversion < 0 || risk_aversion > 1)
+        error("For System_Weighted_CVaR budget constraint, please provide a valid risk aversion weight between 0 and 1.")
+    end
+    if spec.needs_risk_terms && (!haskey(model, :u) || !haskey(model, :cvar_term))
+        error("Cannot run $budget_type budget constraint without risk terms. Please initialize risk terms first.")
+    end
+    haskey(model, spec.name) && error("The master already has a $budget_type budget constraint ($(spec.name)); change it with update_budget_constraint_bendersMP!.")
+
+    params = (w = risk_aversion, transform_sys = NaN, transform_cvar = NaN)
+    if budget_type == "Transformed"
         transform_cvar = 1/(extreme_values[1.0]["CVaR"] - extreme_values[0.0]["CVaR"])
         transform_sys = 1/(extreme_values[0.0]["System Expected"] - extreme_values[1.0]["System Expected"])
-        new_budget = @constraint(model, c_budget_transformed, transform_sys*(model[:exp_sys_cost]) + transform_cvar*(model[:cvar_term]) <= budget)
-        push!(budget_added, :c_budget_transformed)
-        tranformed_dict = Dict("budget" => budget, "transform_cvar" => transform_cvar, "transform_sys" => transform_sys)
-        existing_budgets[budget_type] = tranformed_dict
-        constraint_dict[budget_type] = new_budget
+        params = (w = risk_aversion, transform_sys = transform_sys, transform_cvar = transform_cvar)
+        existing_budgets[budget_type] = Dict("budget" => budget, "transform_cvar" => transform_cvar, "transform_sys" => transform_sys)
     else
-        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'.")
+        existing_budgets[budget_type] = budget
     end
+    new_budget = @constraint(model, spec.lhs(model, params) <= budget, base_name = string(spec.name))
+    model[spec.name] = new_budget
+    constraint_dict[budget_type] = new_budget
 
-    log_detail("Added budget constraint: $(model[budget_added[1]])")
+    log_detail("Added budget constraint: $(model[spec.name])")
     return existing_budgets, constraint_dict
 end
 
+# Sets the right-hand side of the master's `budget_type` budget constraint to new_budget, and records it
+# in existing_budgets (for "Transformed", in its "budget" entry).
 function update_budget_constraint_bendersMP!(model::Model, new_budget::Float64, budget_type::String, existing_budgets::Dict)
+    set_normalized_rhs(model[budget_constraint(budget_type).name], new_budget)
     if budget_type == "Transformed"
-        set_normalized_rhs(model[:c_budget_transformed], new_budget)
         existing_budgets["Transformed"]["budget"] = new_budget
-    elseif budget_type in ("Investment", "Expected", "CVaR", "System_CVaR", "System_Expected")
-        con_sym = Dict("Investment" => :c_budget_inv, "Expected" => :c_budget_exp, "CVaR" => :c_budget_cvar, "System_CVaR" => :c_budget_inv_cvar, "System_Expected" => :c_budget_sys_exp)[budget_type]
-        set_normalized_rhs(model[con_sym], new_budget)
-        existing_budgets[budget_type] = new_budget
-    elseif budget_type == "System_Weighted_CVaR"
-        set_normalized_rhs(model[:c_budget_sys_cvar], new_budget)
-        existing_budgets[budget_type] = new_budget
     else
-        error("Unsupported budget type. Please choose from 'Investment', 'Expected', 'CVaR', 'Transformed', 'System_Expected', 'System_CVaR', or 'System_Weighted_CVaR'.")
+        existing_budgets[budget_type] = new_budget
     end
     log_detail("Updated budget constraint ($budget_type) RHS to: $new_budget")
     return existing_budgets

@@ -12,7 +12,7 @@ holds everything GridFill needs about that portfolio:
   θ  - per-scenario operating cost at x, $, length S. Scenarios are flattened (s,f,k)
        column-major, i.e. the same order compute_cvar uses.
   β  - per-scenario capacity gradient ∂θ_s/∂x, $/MW, size d × S. These are the Benders
-       cut coefficients: the duals of the subproblem capacity Parameters
+       cut coefficients: the duals of the subproblems' fixed capacity variables
        (write_subproblem_results: "capacity dual" and "line dual"). They are usually <= 0.
        An empty d × 0 matrix means "no gradients available".
   p  - scenario probabilities (P_s[s]*P_f[f]*P_k[k]), length S.
@@ -28,6 +28,23 @@ Important: θ and β are always taken from subproblems solved AT x. The Summary 
 EV_OpCost/CVaR_OpCost come from the last Benders iterate's estimate, which can belong to a
 slightly different capacity (the converged MP is re-solved without regularization before
 reporting), so they are never used for GridFill's brackets.
+
+Terms used across the GridFill files (src/model/sampling/) and the cut export (Export_cuts.jl).
+The cut math, per block and for CVaR, is in docs/benders_block_cuts.pdf.
+  θ        operating cost (per scenario, or per subproblem as θb), $
+  β, G     capacity gradients ∂θ/∂x, $/MW: β for a solve's own scenarios, G for a cut bank's
+           columns. A cut is a + gᵀx <= θ(x), a tangent from one solve, valid at every x.
+  plan     a capacity vector x (anchor, MGA solve or GridFill sample) with its solved θ, β
+  parent   a solved plan used to build blends
+  blend    x = Σ w_j x_j, a convex combination of parents (weights w, usually 3 parents)
+  bracket  the blend's op-cost bounds before it is solved: the cut floor below (convexity) and
+           the parents' weighted costs above (gridfill_bounds.jl)
+  ĉ, v̂     a plan's normalized cost coordinates: Inv + EV and Inv + CVaR scaled between the
+           EV-optimal and CVaR-optimal anchors (gridfill_sampler.jl)
+  cell     one square of the (ĉ, v̂) grid GridFill tries to fill, cell size g
+  aim      the (ĉ, v̂) point inside a cell a blend's weights are chosen to land on
+  plane    in a "planes" cut export, one hyperplane per (scenario, plan): the sum of each
+           block's best cut at that plan (Export_cuts.jl)
 
 ==========================================================================================#
 
@@ -46,6 +63,7 @@ end
 # One block per scenario: the subproblem terms are the scenario terms
 FinalSolve(name, x, θ, β, p, inv_cost, ok) = FinalSolve(name, x, θ, β, p, inv_cost, ok, θ, β)
 
+# False once the per-block gradients were freed (gradients_released) or if none were recorded
 has_gradients(fs::FinalSolve) = size(fs.βb, 2) == length(fs.θb) && !isempty(fs.θb)
 
 # Expected and CVaR operating cost of a solve, from its own per-scenario costs

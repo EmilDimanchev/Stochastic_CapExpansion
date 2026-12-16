@@ -293,7 +293,8 @@ end
         picked_cells = [cands.cell[i] for (i, _) in sel]
         @test all(count(==(c), picked_cells) <= 2 for c in unique(picked_cells))
         @test length(sel) == sum(min(2, count(==(c), cands.cell)) for c in unique(cands.cell))
-        @test issorted([d for (_, d) in sel]; rev = true)     # max-min: each pick's distance is <= the previous one's
+        one_each = select_gridfill(cands, ctx, Dict(c => 1 for c in targets), 1000)
+        @test issorted([d for (_, d) in one_each]; rev = true) # one pick per empty cell: plain max-min, so novelty only falls
         @test select_gridfill(cands, ctx, quota, 5) == sel[1:5]  # the pick order is a priority list
         # No collapse to the centroid: picks are more spread out than random candidates of the same size
         Y = cands.X ./ ctx.scale'
@@ -560,6 +561,54 @@ end
 
         # Peak memory is measured in fresh processes by test_nearest_distance_memory(): @allocated
         # counts every block, so it is the same for both versions and can't show the peak.
+    end
+
+    @testset "Novelty: spread within the cell without copying other cells' plans" begin
+        @test novelty(2.0, Inf) == 2.0               # empty cell: distance to the nearest plan anywhere
+        @test novelty(2.0, 8.0) == 4.0
+        ctx = gf_context(bank)
+        counts = cell_counts(ctx.K, ctx.g)
+        cell = argmax(counts)                        # a cell that already holds plans
+        in_cell = [cell_of(ctx.K[i, :], ctx.g) == cell for i in axes(ctx.K, 1)]
+        r = cell_candidates(ctx, cell, GF_FAST, 30, 7, 1)
+        d_any, d_cell = novelty_distances(ctx, cell, r.X)
+        @test d_any ≈ nearest_distance(r.X, ctx.X, ctx.scale)
+        @test d_cell ≈ nearest_distance(r.X, ctx.X[in_cell, :], ctx.scale)
+        @test all(d_cell .>= d_any .- 1e-12)
+        @test r.novelty ≈ novelty.(d_any, d_cell) && issorted(r.novelty; rev = true)
+
+        # Selection: the first pick has the best novelty; the second counts the first as a plan in this cell
+        cands = pool_candidates([r])
+        (i1, n1), (i2, n2) = select_gridfill(cands, ctx, Dict(cell => 2), 2)
+        @test i1 == 1 && n1 ≈ r.novelty[1]
+        to_first = vec(pairwise_distances(r.X ./ ctx.scale', r.X[1:1, :] ./ ctx.scale'))
+        after = novelty.(min.(d_any, to_first), min.(d_cell, to_first))
+        @test n2 ≈ maximum(after[2:end]) && i2 == argmax([-Inf; after[2:end]])
+    end
+
+    @testset "Capacities every plan shares don't swamp the novelty distance" begin
+        # Blending a capacity that is equal in every parent returns it with round-off, so once samples join the
+        # solved plans its range is ~1e-12 MW instead of 0. Dividing by that range made every distance 0.
+        rng = Xoshiro(5)
+        bank, tc, p = gf_bank()
+        shared = [44703.6, 371.1, 0.1 + 0.2]
+        with_shared(fs, x) = FinalSolve(fs.name, vcat(x, shared), fs.θ, vcat(fs.β, zeros(length(shared), size(fs.β, 2))), fs.p, fs.inv_cost, true)
+        shared_bank = [with_shared(fs, fs.x) for fs in bank]
+        X = reduce(vcat, [fs.x' for fs in shared_bank])
+
+        tri = rand(rng, 1:length(bank), 64, 3)
+        W = rand(rng, 64, 3); W ./= sum(W; dims = 2)
+        blends = blend_capacities(X, tri, W)
+        @test any(>(0), maximum(blends; dims = 1) .- minimum(blends; dims = 1) |> r -> r[end-2:end]) # the round-off is there
+        samples = [(fs = gf_solve("GridFill_$i", blends[i, 1:4], tc, p); FinalSolve(fs.name, blends[i, :], fs.θ, vcat(fs.β, zeros(3, size(fs.β, 2))), fs.p, fs.inv_cost, true)) for i in 1:64]
+
+        ctx = gf_context(vcat(shared_bank, samples))
+        plain = gf_context(vcat(bank, [gf_solve(s.name, s.x[1:4], tc, p) for s in samples]))
+        Y = blend_capacities(X, rand(rng, 1:length(bank), 200, 3), W[rand(rng, 1:64, 200), :])
+        novelty = nearest_distance(Y, ctx.X, ctx.scale)
+        @test all(>(0), novelty)
+        @test novelty ≈ nearest_distance(Y[:, 1:4], plain.X, plain.scale) # as if the shared capacities weren't there
+        @test capacity_scale([0.0 5.0 1e-21; 10.0 5.0 0.0]) == [10.0, Inf, Inf]
     end
 
     @testset "Valid-blend count per cell (sizes the candidate-stage temporaries)" begin

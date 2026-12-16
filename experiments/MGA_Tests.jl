@@ -3,7 +3,7 @@ using Distributed
 @everywhere include("../src/Stochastic_CapExpansion.jl")
 
 @everywhere using .Stochastic_CapExpansion
-@everywhere using Revise, JuMP, Gurobi, HiGHS, Ipopt, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributions
+@everywhere using Revise, JuMP, Gurobi, HiGHS, DataFrames, CSV, YAML, Random, LinearAlgebra, Combinatorics, Dates, Distributions
 using Clarabel
 
 #=========================

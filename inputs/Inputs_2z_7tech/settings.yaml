@@ -46,7 +46,7 @@ Max nse: [0.917,0.05,0.03,0.003]
 Master problem settings: # read through master_settings(settings), src/settings/load_settings.jl
   Threads: 0 # Gurobi Threads for every master solve (0: Gurobi's default, every logical core it sees on the node, not the job's allocation). Set to the job's cores on Della; master and subproblem rounds never overlap
   Regularization flag: true
-  Regularization strategy: "Level Set" # "Level Set" or "QTR"
+  Regularization strategy: "Level Set" # the only strategy: a level-set solve stabilizes each master iterate
   LB stall limit: 10 # iterations in a row without LB improvement before regularization is turned off for the rest of that solve
   LB stall tolerance: 1.0e-6 # an iteration counts toward the stall limit when LB improves by at most this fraction of |LB|
 
