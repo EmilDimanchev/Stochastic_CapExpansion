@@ -9,6 +9,8 @@ GridFill sampler: entry points (src/model/sampling)
   test_cut_export_units()               - solver-free unit tests of the cut export (tests/cut_export_tests.jl)
   test_memory_log_units()               - log_memory_status and worker BLAS threads (tests/memory_log_tests.jl)
   test_run_log_units()                  - "Log style" loggers, ITER|/SOLVE| lines and parse_run_log, plus a tiny della/laptop run (tests/run_log_tests.jl)
+  test_run_settings_units()             - Della GridFill runs take their sample count from the settings files (tests/run_settings_tests.jl)
+  test_cold_start_units()               - "Cold subproblem rounds": first solves from scratch, then warm starts (tests/cold_start_tests.jl)
   test_nearest_distance_memory()        - memory/time of nearest_distance, full vs chunked, at Della sizes (needs ~3 GB)
   cut_export_test_laptop("cx_1")        - gridfill_test_laptop with the cut export on
 
@@ -18,6 +20,8 @@ test_gridfill_units(test_index = "gridfill_units") = include(joinpath(@__DIR__, 
 test_cut_export_units(test_index = "cut_export_units") = include(joinpath(@__DIR__, "..", "..", "tests", "cut_export_tests.jl"))
 test_memory_log_units(test_index = "memory_log_units") = include(joinpath(@__DIR__, "..", "..", "tests", "memory_log_tests.jl"))
 test_run_log_units(test_index = "run_log_units") = include(joinpath(@__DIR__, "..", "..", "tests", "run_log_tests.jl"))
+test_run_settings_units(test_index = "run_settings_units") = include(joinpath(@__DIR__, "..", "..", "tests", "run_settings_tests.jl"))
+test_cold_start_units(test_index = "cold_start_units") = include(joinpath(@__DIR__, "..", "..", "tests", "cold_start_tests.jl"))
 test_nearest_distance_memory(test_index = "nearest_distance_memory") = include(joinpath(@__DIR__, "..", "..", "tests", "nearest_distance_memory.jl"))
 
 # Laptop inputs, workers and subproblems. `fast` uses one gas and one weather scenario, keeping
@@ -57,10 +61,14 @@ end
 cut_export_test_laptop(test_index; cut_export_overrides::AbstractDict = Dict(), kwargs...) =
     gridfill_test_laptop(test_index; cut_export_overrides = merge(Dict{String,Any}("Export cuts" => true), cut_export_overrides), kwargs...)
 
-# `inputs_folder` picks the case and `settings_overrides` replaces settings keys (e.g. "Subproblems per
-# scenario", or Dict("Master problem settings" => Dict("Threads" => 32)): nested blocks merge) after the
-# Della profile is loaded, before the inputs are read.
-function gridfill_test_della(test_index; n_samples::Int = 2000, inputs_folder = joinpath("inputs", "Inputs_2z_7tech"), settings_overrides::AbstractDict = Dict(), sampling_overrides::AbstractDict = Dict(), cut_export_overrides::AbstractDict = Dict(), run_overrides::AbstractDict = Dict())
+# A GridFill run's "Sampling settings" overrides: GridFill on, plus whatever the run script asks for. Every
+# other value, the number of samples included, comes from settings.yaml and its settings_della.yaml profile.
+gridfill_sampling_overrides(sampling_overrides::AbstractDict = Dict()) = merge(Dict{String,Any}("Method" => "GridFill"), sampling_overrides)
+
+# `inputs_folder` picks the case. Its settings come from settings.yaml and settings_della.yaml; change values
+# there, not in the run script. The *_overrides are for one-off tests: `settings_overrides` replaces settings
+# keys (nested blocks merge) after the Della profile is loaded, before the inputs are read.
+function gridfill_test_della(test_index; inputs_folder = joinpath("inputs", "Inputs_2z_7tech"), settings_overrides::AbstractDict = Dict(), sampling_overrides::AbstractDict = Dict(), cut_export_overrides::AbstractDict = Dict(), run_overrides::AbstractDict = Dict())
     results_folder = joinpath("outputs", "Test_"*string(test_index))
     summary_folder = joinpath(results_folder, "Summary")
     mkpath(summary_folder)
@@ -72,15 +80,15 @@ function gridfill_test_della(test_index; n_samples::Int = 2000, inputs_folder = 
     results_folder = joinpath(results_folder, "GridFill")
     run_stochastic_exploration_risk_pareto(SPs, inputs, settings, results_folder, summary_folder;
         budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => true),
-        cap_settings = Dict("Cap wings" => true, "Cap levels" => [1, 3]),
+        cap_settings = Dict("Cap wings" => true),
         mapping_settings = Dict("Mapping" => false),
         run_settings = merge(Dict{String,Any}("Summary name" => "GridFill"), run_overrides),
-        sampling_settings = merge(Dict{String,Any}("Method" => "GridFill", "Samples" => n_samples), sampling_overrides),
+        sampling_settings = gridfill_sampling_overrides(sampling_overrides),
         cut_export_settings = cut_export_overrides)
 end
 
 # Scenario counts are read by load_input_data, so they must be set before it runs.
-function weather_gridfill_test_della(test_index; n_samples::Int = 2000, sampling_overrides::AbstractDict = Dict())
+function weather_gridfill_test_della(test_index; sampling_overrides::AbstractDict = Dict())
     results_folder = joinpath("outputs", "Test_"*string(test_index))
     summary_folder = joinpath(results_folder, "Summary")
     inputs_folder = joinpath("inputs", "Inputs_2z_7tech")
@@ -94,8 +102,8 @@ function weather_gridfill_test_della(test_index; n_samples::Int = 2000, sampling
     results_folder = joinpath(results_folder, "GridFill")
     run_stochastic_exploration_risk_pareto(SPs, inputs, settings, joinpath(results_folder, "Pareto5"), summary_folder;
         budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => true),
-        cap_settings = Dict("Cap wings" => true, "Cap levels" => [1, 3]),
+        cap_settings = Dict("Cap wings" => true),
         mapping_settings = Dict("Mapping" => false),
         run_settings = Dict("Summary name" => "GridFill"),
-        sampling_settings = merge(Dict{String,Any}("Method" => "GridFill", "Samples" => n_samples, "Write gradients" => true), sampling_overrides))
+        sampling_settings = gridfill_sampling_overrides(merge(Dict{String,Any}("Write gradients" => true), sampling_overrides)))
 end

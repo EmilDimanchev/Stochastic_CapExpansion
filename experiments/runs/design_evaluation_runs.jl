@@ -29,7 +29,7 @@ run_design_csv_evaluation_della(test_index, design_file; kwargs...) =
 Re-evaluate every plan of a finished run from its Summary CSV, to get its outcome file
 (src/results/Write_outcomes.jl) without repeating the run, e.g. for the 16-zone run
   reevaluate_plans_della("reeval_16z", "path/to/Summary_GridFill.csv";
-      inputs_folder = joinpath("inputs", "Inputs_16z_GenX"), settings_overrides = Dict("Subproblems per scenario" => 12))
+      inputs_folder = joinpath("inputs", "Inputs_16z_GenX"))
 Solves subproblems only. `rows` picks plans by row number, for a trial.
 
 ==========#
