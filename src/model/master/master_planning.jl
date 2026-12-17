@@ -17,7 +17,7 @@ function build_planning_model(inputs, settings; risk_aversion_weight = 0.5)
     if settings["Solver"] == "HiGHS"
         set_optimizer(MP, master_highs_optimizer())
     elseif settings["Solver"] == "Gurobi"
-        set_optimizer(MP, Gurobi.Optimizer)
+        set_optimizer(MP, gurobi_optimizer)
         set_gurobi_attributes!(MP, master_gurobi_attributes(settings))
     end
 

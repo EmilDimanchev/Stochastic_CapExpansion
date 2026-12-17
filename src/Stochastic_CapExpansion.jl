@@ -13,6 +13,7 @@ module Stochastic_CapExpansion
         "inputs/cost_construction.jl",
         "inputs/scenario_selection.jl",
         "model/Stochastic_expansion.jl",
+        "model/gurobi_session.jl",
         "model/benders/worker_functions.jl",   # SubproblemSet
         "model/benders/cut_pool.jl",           # CutPool
         "model/benders/cut_exchange.jl",       # CutPacket, PoolSnapshot

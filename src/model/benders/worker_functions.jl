@@ -310,7 +310,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
         # solve instead of re-deriving a starting point from scratch every iteration.
         set_optimizer_attribute(ED, "run_crossover", "on")
     elseif settings["Solver"] == "Gurobi"
-        set_optimizer(ED, Gurobi.Optimizer)
+        set_optimizer(ED, gurobi_optimizer)
         set_gurobi_attributes!(ED, subproblem_gurobi_attributes(settings))
     end
     set_silent(ED)
