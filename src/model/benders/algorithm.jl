@@ -106,13 +106,13 @@ if passed, must agree) and θ the S × F × K scenario operating costs from the 
 Each iteration j solves the master (separate!), solves the subproblems at its plan, and bounds the
 objective: LB is the master's objective value (the best so far is kept), UB the cost of the best
 plan evaluated so far (inv + w·E[θ] + (1 - w)·CVaR[θ]), gap = (UB - LB) / |LB|. At gap <=
-"Convergence tolerance" the master is re-solved and its plan evaluated with the full payload
-(finish_converged_solve!); otherwise one cut per subproblem (scenario × time block) is added. A
+"Convergence tolerance" that best plan, the one UB belongs to, is the answer and is evaluated with the
+full payload (evaluate_final_plan!); otherwise one cut per subproblem (scenario × time block) is added. A
 solve that hasn't converged after "Max iterations" errors.
 
 - `Eval_SPs`: evaluation subproblems the final plan is also scored on (results "SPs_eval",
   "CVaR_Eval", "Expected Value Eval").
-- `mapping`: keep every iterate within "Mapping gap threshold" (results "All MP/SP outputs per
+- `mapping`: keep every iterate from the first one within "Mapping gap threshold" (results "All MP/SP outputs per
   iteration", "CVaR_hist", "Expected Value hist", from "first_write"), and turn regularization off
   once the first one is kept. Ignored at w = 0, whose iterates are unbounded in expected cost.
   Mapping needs each iterate's full subproblem results, so it also turns minimal_payload off.
@@ -165,6 +165,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
     expected_value = 0.0
     cvar_estimate = 0.0
     min_UB = Inf
+    best_plan = nothing # master outputs of the plan min_UB belongs to
     # Stagnation fallback: if the LB hasn't moved for `lb_stall_limit` iterations, regularization is
     # turned off for the rest of this solve (see the regularization branch).
     mp_settings = master_settings(settings)
@@ -256,6 +257,7 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         end
         if UB < min_UB
             min_UB = UB
+            best_plan = output_mp
         end
         push!(UB_hist, min_UB)
         
@@ -278,14 +280,12 @@ function benders_algorithm(inputs::Dict, settings::Dict, MP::Model, SPs, case_na
         if gap <= conv_tol    
             log_detail("Convergence achieved with maximum percentage gap of $((gap) * 100)%")
             final_start = time()
-            output_mp, sp_all_results = finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, risk_aversion_weight)
-            all_outputs_mp[j] = output_mp
+            sp_all_results = evaluate_final_plan!(results, best_plan, SPs, Eval_SPs, inputs, settings)
+            all_outputs_mp[j] = best_plan
             all_outputs_sp[j] = sp_all_results
             evs[j] = expected_cost(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k)
             cvars[j] = compute_cvar(scenario_objectives(sp_all_results, S, F, K), P, P_f, P_k, VaR_Percent)
             push!(time_reg_hist, 0.0)
-            # From the final re-solve's subproblems, so they describe the plan in results["MP"]
-            # (the re-solve can land on a different plan than the last iterate's)
             results["CVaR"] = cvars[j]
             results["Expected Value"] = evs[j]
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
@@ -451,24 +451,24 @@ function master_lower_bound(output_mp, w, scale)
 end
 
 """
-    finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w)
+    evaluate_final_plan!(results, plan, SPs, Eval_SPs, inputs, settings)
 
-The work both Benders loops do once a solve has converged: re-solve the master MP (at risk weight
-w, run_planning_model), then solve every subproblem in SPs at that plan with the full payload
-(hourly results included, not just what the cuts need). With evaluation subproblems Eval_SPs
+The work both Benders loops do once a solve has converged: solve every subproblem in SPs at the final
+`plan` (a master solution, from write_outputs) with the full payload, not just what the cuts need. The
+master isn't solved again: by now its cuts have been pruned, so it could return a plan that was never
+checked for convergence. With evaluation subproblems Eval_SPs
 (not `nothing`), the plan is also solved on those, and their results, operating-cost CVaR and
 expected value go in `results` as "SPs_eval", "CVaR_Eval" and "Expected Value Eval" (scenario
-probabilities from inputs["Full ... scenario probabilities"]). Sets results["MP"] (the master's
-outputs) and results["SPs"] (S × F × K subproblem results) and returns both.
+probabilities from inputs["Full ... scenario probabilities"]). Sets results["MP"] (`plan`) and
+results["SPs"] (S × F × K subproblem results) and returns the latter.
 """
-function finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w)
-    output_mp = run_planning_model(MP, settings, w)
-    sp_all_results = run_all_subproblems(SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
-    results["MP"] = output_mp
+function evaluate_final_plan!(results, plan, SPs, Eval_SPs, inputs, settings)
+    sp_all_results = run_all_subproblems(SPs, inputs, settings, plan["Capacity"], plan["Line expansion"]; minimal_payload=false)
+    results["MP"] = plan
     results["SPs"] = sp_all_results
     if Eval_SPs !== nothing
-        log_detail("Evaluating current MP solution on evaluation SPs to track performance on these scenarios.")
-        outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, output_mp["Capacity"], output_mp["Line expansion"]; minimal_payload=false)
+        log_detail("Evaluating the final plan on evaluation SPs to track performance on these scenarios.")
+        outputs_sp_eval = run_all_subproblems(Eval_SPs, inputs, settings, plan["Capacity"], plan["Line expansion"]; minimal_payload=false)
         (S_eval, F_eval, K_eval) = scenario_dims(Eval_SPs)
         P_eval = inputs["Full Demand scenario probabilities"]
         P_f_eval = inputs["Full Gas price scenario probabilities"]
@@ -478,8 +478,12 @@ function finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, w
         results["CVaR_Eval"] = compute_cvar(θ_eval, P_eval, P_f_eval, P_k_eval, settings["Value-at-Risk percent"])
         results["Expected Value Eval"] = expected_cost(θ_eval, P_eval, P_f_eval, P_k_eval)
     end
-    return output_mp, sp_all_results
+    return sp_all_results
 end
+
+# True when one plan meets every budget of an MGA solve. `gaps` holds that plan's relative gap to each
+# budget, (cost - budget)/|budget|; a plan under a budget (gap <= 0) meets it however far under it is.
+budgets_met(gaps, settings) = maximum(gaps) <= max(settings["Budget convergence tolerance"], settings["Convergence tolerance"])
 
 """
     compute_cvar(SP_obj, P, P_f, P_k, VaR_Percent)
@@ -568,12 +572,13 @@ already in MP (budget type => right-hand side, or for "Transformed" a Dict with 
 "transform_cvar" and "transform_sys"; see add_budget_constraint_bendersMP).
 
 Each iteration solves the master, solves the subproblems at its plan and, per budget type, takes
-the budget's right-hand side as LB and the plan's cost under that type as UB (the smallest so far
-is kept, costs in units of settings["Scaling factor cost"]): gap = (UB - LB) / |LB|. The solve has
-converged when the largest gap is within "Budget convergence tolerance" of 0, or every gap is at most
-"Convergence tolerance" (for each budget, some plan evaluated so far is within it). Then the master is
-re-solved and its plan evaluated with the full payload (finish_converged_solve!); otherwise one cut
-per subproblem is added. "System_Weighted_CVaR" budgets use settings["Risk aversion weight"] as w.
+the budget's right-hand side as LB and that plan's cost under that type as UB (costs in units of
+settings["Scaling factor cost"]): gap = (UB - LB) / |LB|, negative when the plan is under budget. The
+solve has converged when one plan meets every budget at once (budgets_met). That plan is the master's
+optimum over the cuts so far, so no plan within the budgets goes further along the direction. It's
+the answer, and is evaluated with the full payload (evaluate_final_plan!); otherwise one cut per
+subproblem is added. The gaps and UBs aren't running minima: an earlier plan that met one budget says
+nothing about this one. "System_Weighted_CVaR" budgets use settings["Risk aversion weight"] as w.
 
 `Eval_SPs`, `mapping`, minimal_payload, `cut_pool` and `mga_vector` work as in benders_algorithm
 (here mapping is never switched off and regularization is not used). `solve_type` is "Budget", "EV
@@ -593,7 +598,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     Eval_SPs === nothing || log_detail("Evaluation SPs provided. Will use these to catalogue performance in addition to base SPs.")
 
 
-    conv_tol = settings["Convergence tolerance"]
     capacity_mix = []
     line_expansion = []
     results = Dict{String, Any}()
@@ -608,7 +612,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
 
     budget_types = collect(keys(budgets))
     UBs = [Inf for _ in budget_types]
-    min_UBs = [Inf for _ in budget_types]
     gaps = [Inf for _ in budget_types]
     LBs = [0.0 for _ in budget_types]
 
@@ -710,8 +713,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         end
 
 
-        # Build actual UBs based on risk aversion settings and budget types. Supports multiple budget
-        # types at once, tracking the minimum UB across iterations for each type separately
+        # This plan's cost under each budget type
         for (i, budget_type) in enumerate(budget_types)
             if budget_type == "System_Expected"
                 UBs[i] = expected_value + output_mp["Inv_cost"]/scale
@@ -729,12 +731,8 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             else
                 error("Budget type $(budget_type) not recognized for UB calculation.")
             end
-
-            if UBs[i] < min_UBs[i]
-                min_UBs[i] = UBs[i]
-            end
         end
-        push!(UB_hist, min_UBs)
+        push!(UB_hist, copy(UBs))
 
         
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -742,17 +740,17 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
         for (i, type) in enumerate(budget_types)
-            gaps[i] = (min_UBs[i] - LBs[i])/abs(LBs[i])
+            gaps[i] = (UBs[i] - LBs[i])/abs(LBs[i])
             log_detail("Budget type: $(type), Gap: $(round(gaps[i], digits=4) * 100)%, LB: $(round(LBs[i], digits=6)), " *
-                       "UB: $(round(min_UBs[i], digits=6)), Time MP: $(round(time_mp; digits=2)) seconds, Time SP: $(round(time_sp; digits=2)) seconds")
+                       "UB: $(round(UBs[i], digits=6)), Time MP: $(round(time_mp; digits=2)) seconds, Time SP: $(round(time_sp; digits=2)) seconds")
         end
-        @info(iter_line(case_name, j; gap = [t => gaps[i] for (i, t) in enumerate(budget_types)], UB = [t => min_UBs[i] for (i, t) in enumerate(budget_types)],
+        @info(iter_line(case_name, j; gap = [t => gaps[i] for (i, t) in enumerate(budget_types)], UB = [t => UBs[i] for (i, t) in enumerate(budget_types)],
                         time_mp = time_mp, time_sp = time_sp, sep = sep_hist[end], live = length(cut_pool.live)))
         push!(gap_hist, deepcopy(gaps))
-        if isapprox(maximum(gaps), 0; atol = settings["Budget convergence tolerance"]) || all(gaps .<= conv_tol)    
+        if budgets_met(gaps, settings)
             log_detail("Convergence achieved with maximum percentage gap of $((maximum(gaps)) * 100)%")
             final_start = time()
-            output_mp, sp_all_results = finish_converged_solve!(results, MP, SPs, Eval_SPs, inputs, settings, risk_aversion_weight)
+            sp_all_results = evaluate_final_plan!(results, output_mp, SPs, Eval_SPs, inputs, settings)
             θ_final = scenario_objectives(sp_all_results, S, F, K)
             ev_final, cvar_final = expected_cost(θ_final, P, P_f, P_k), compute_cvar(θ_final, P, P_f, P_k, VaR_Percent)
             if mapping 
@@ -769,8 +767,6 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             end
             results["Time MP hist"] = time_MP_hist
             results["Time SP hist"] = time_SP_hist
-            # From the final re-solve's subproblems, so they describe the plan in results["MP"]
-            # (the re-solve can land on a different plan than the last iterate's)
             results["Expected Value"] = ev_final
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
             results["Line expansion per iteration"] = [round.(row; digits=2) for row in line_expansion]
@@ -784,7 +780,8 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             results["Time final"] = time() - final_start
             break
         else
-            if mapping && maximum(gaps) <= settings["Mapping settings"]["Mapping gap threshold"]
+            # Every iterate from the first one within the threshold on: write_mapping_results stops at a missing one
+            if mapping && (indicator_written || maximum(gaps) <= settings["Mapping settings"]["Mapping gap threshold"])
                 all_outputs_sp[j] = outputs_sp
                 cvars[j] = cvar_estimate*scale
                 evs[j] = expected_value*scale
