@@ -12,7 +12,11 @@ splitting a scenario into blocks is exact: its objective and duals are the sums 
 scenario, as before.
 
 The models live in one place only: on the main process for a serial build, or only on the
-workers for a parallel build (the main process keeps just the shape and the worker assignment).
+workers for a parallel build (the SubproblemSet then holds just the shape and which worker has what).
+
+A worker set can be solved from any process it's sent to, not only the main one: parallel MGA masters
+(mga_masters.jl) each hold a copy. They share the workers by taking turns: one whole round of
+subproblems (every worker, one capacity point) at a time, see SubproblemTurn.
 
 ==========#
 
@@ -21,20 +25,48 @@ const SubproblemKey = NTuple{4, Int}
 # On each worker: its own subproblem models, and the inputs and settings they were built with
 const WORKER_SP_CACHE = Dict{SubproblemKey, Model}()
 const WORKER_DATA_CACHE = Dict{Symbol, Any}()
-# On the main process: the keys each worker holds, and the worker holding each key
-const MASTER_WORKER_SP_KEYS = Dict{Int, Set{SubproblemKey}}()
-const MASTER_SCENARIO_TO_WORKER = Dict{SubproblemKey, Int}()
 const WORKER_SOLVE_COUNTER = Ref(0)
 # Counts parallel builds. Each one replaces every worker's models, so a SubproblemSet from an
-# earlier build no longer has models behind it.
+# earlier build no longer has models behind it. Each worker keeps the id of the build it holds
+# (WORKER_DATA_CACHE[:build_id]) and refuses to solve for any other.
 const MASTER_BUILD_ID = Ref(0)
+
+# The right to use the subproblem workers, shared by the processes that solve on them. `token` holds one
+# item: take it before a round of subproblems, put it back after. Waiting processes get it in the
+# order they asked. `waited` is this process's wait (s) before its last round.
+mutable struct SubproblemTurn
+    token::RemoteChannel{Channel{Bool}}
+    waited::Float64
+end
+SubproblemTurn(token::RemoteChannel) = SubproblemTurn(token, 0.0)
+
+# f() while holding the turn (or straight away when there's nobody to share with). If the turn's channel was
+# closed, because another process using the workers failed, this throws instead of waiting forever.
+function with_turn(f, turn::SubproblemTurn)
+    start = time()
+    take!(turn.token)
+    turn.waited = time() - start
+    try
+        return f()
+    finally
+        put!(turn.token, true)
+    end
+end
+with_turn(f, ::Nothing) = f()
 
 # Handle to the subproblems from one build_all_subproblems call
 struct SubproblemSet
     dims::NTuple{4, Int}                    # (S, F, K, B)
     models::Union{Array{Model,4}, Nothing}  # main-process models, or nothing when they live on the workers
     build_id::Int                           # MASTER_BUILD_ID of a worker build (0 for a main-process set)
+    owners::Dict{Int, Vector{SubproblemKey}} # worker pid => the subproblems it holds (empty for a main-process set)
+    turn::Union{SubproblemTurn, Nothing}    # taken for every round when several processes solve this set, else nothing
 end
+
+SubproblemSet(dims, models::Array{Model,4}) = SubproblemSet(dims, models, 0, Dict{Int, Vector{SubproblemKey}}(), nothing)
+SubproblemSet(dims, owners::Dict, build_id::Int) = SubproblemSet(dims, nothing, build_id, owners, nothing)
+# The same worker set for a process that shares the workers with others
+shared_subproblems(SPs::SubproblemSet, turn::SubproblemTurn) = SubproblemSet(SPs.dims, SPs.models, SPs.build_id, SPs.owners, turn)
 
 Base.size(SPs::SubproblemSet) = SPs.dims
 Base.size(SPs::SubproblemSet, d::Integer) = SPs.dims[d]
@@ -44,13 +76,19 @@ on_workers(SPs::SubproblemSet) = SPs.models === nothing
 # Demand, gas and weather scenario counts (S, F, K), without the time blocks
 scenario_dims(SPs::SubproblemSet) = SPs.dims[1:3]
 
-# A worker set can only be solved while its models are still the ones cached on the workers
+# Seconds this process waited for its turn before its last round; nothing for a set it doesn't share
+turn_wait(SPs::SubproblemSet) = SPs.turn === nothing ? nothing : SPs.turn.waited
+
+# A worker set can only be solved while the workers holding it are running. Whether they still hold this
+# build is checked on the workers (_check_build).
 function _check_worker_set(SPs::SubproblemSet)
-    SPs.build_id == MASTER_BUILD_ID[] || error("These subproblems were built on the workers (build $(SPs.build_id)), but a later parallel build " *
-        "(build $(MASTER_BUILD_ID[])) has replaced them. Call build_all_subproblems() again for this set.")
-    nworkers() > 0 || error("These subproblems live on distributed workers, but none are running. Call build_all_subproblems() again.")
+    gone = setdiff(keys(SPs.owners), procs())
+    isempty(gone) || error("These subproblems live on distributed workers, but worker(s) $(sort!(collect(gone))) are no longer running. Call build_all_subproblems() again.")
     return nothing
 end
+_check_build(build_id::Int) = (current = get(WORKER_DATA_CACHE, :build_id, 0); build_id == current ||
+    error("These subproblems were built on the workers (build $build_id), but a later parallel build (build $current) has replaced them. " *
+          "Call build_all_subproblems() again for this set."))
 
 # Worker memory logging, off unless "Memory debug flag" is set: one line per logged solve with the
 # worker's free memory, how many models it caches and (optionally) the size of the result it returns
@@ -84,9 +122,10 @@ end
 
 # Worker-side steps of a parallel build (build_all_subproblems): store the inputs and settings, drop
 # the previous build's models, and build and cache one subproblem
-function _set_worker_problem_data!(inputs, settings)
+function _set_worker_problem_data!(inputs, settings, build_id::Int)
     WORKER_DATA_CACHE[:inputs] = inputs
     WORKER_DATA_CACHE[:settings] = settings
+    WORKER_DATA_CACHE[:build_id] = build_id
     return nothing
 end
 
@@ -116,8 +155,9 @@ end
 # Several capacity points on this worker's own scenarios, one after the other. Each cached
 # model only ever sees one point at a time and warm-starts from the previous point's basis.
 # Returns results[point][key index].
-function _run_cached_batch!(scenario_keys::Vector{SubproblemKey}, capacities::Vector{Vector{Float64}},
+function _run_cached_batch!(build_id::Int, scenario_keys::Vector{SubproblemKey}, capacities::Vector{Vector{Float64}},
         capacity_lines::Vector{Vector{Float64}}, minimal_payload::Bool)
+    _check_build(build_id)
     return [[_run_cached_subproblem!(key, cap, line, minimal_payload) for key in scenario_keys] for (cap, line) in zip(capacities, capacity_lines)]
 end
 
@@ -150,27 +190,22 @@ function build_all_subproblems(inputs, settings)
     if settings["Parallel flag"] && nworkers() > 0 && (S > 1 || F > 1 || K > 1)
         @info "Building $(S*F*K) scenarios × $(B) time blocks in parallel using $(nworkers()) distributed workers..."
         pids = workers()
-        empty!(MASTER_SCENARIO_TO_WORKER)
+        build_id = (MASTER_BUILD_ID[] += 1)
         @sync for pid in pids
             @async begin
                 remotecall_wait(_clear_worker_subproblem_cache!, pid)
-                remotecall_wait(_set_worker_problem_data!, pid, inputs, settings)
-                worker_set = get!(MASTER_WORKER_SP_KEYS, pid, Set{SubproblemKey}())
-                empty!(worker_set)
+                remotecall_wait(_set_worker_problem_data!, pid, inputs, settings, build_id)
             end
         end
         # Round-robin over (scenario, block), so one scenario's blocks are spread across workers
-        scenario_keys = [(s, f, k, b) for s in 1:S, f in 1:F, k in 1:K, b in 1:B]
-        @sync for (idx, scenario_key) in enumerate(scenario_keys)
-            @async begin
-                pid = pids[mod1(idx, length(pids))]
-                remotecall_wait(_build_and_cache_subproblem!, pid, scenario_key)
-                push!(MASTER_WORKER_SP_KEYS[pid], scenario_key)
-                MASTER_SCENARIO_TO_WORKER[scenario_key] = pid
+        scenario_keys = vec([(s, f, k, b) for s in 1:S, f in 1:F, k in 1:K, b in 1:B])
+        owners = Dict(pid => scenario_keys[w:length(pids):end] for (w, pid) in enumerate(pids) if w <= length(scenario_keys))
+        @sync for (pid, owned) in owners
+            @async for key in owned
+                remotecall_wait(_build_and_cache_subproblem!, pid, key)
             end
         end
-        MASTER_BUILD_ID[] += 1
-        return SubproblemSet((S, F, K, B), nothing, MASTER_BUILD_ID[])
+        return SubproblemSet((S, F, K, B), owners, build_id)
     else
         if settings["Parallel flag"] && nworkers() == 0
             @warn("Parallel flag is true but no distributed workers are available. Falling back to serial subproblem build.")
@@ -178,7 +213,7 @@ function build_all_subproblems(inputs, settings)
             @info("One Scenario selected, building its $(B) time block(s) on main process")
         end
         models = [build_subproblem(inputs, settings, [s,f,k]; hours = blocks[b]) for s in 1:S, f in 1:F, k in 1:K, b in 1:B]
-        return SubproblemSet((S, F, K, B), models, 0)
+        return SubproblemSet((S, F, K, B), models)
     end
 end
 
@@ -662,11 +697,10 @@ function _gc_if_allocated(threshold_bytes::Union{Nothing,Int64})
     return true
 end
 
-# Returns how many processes collected.
-function gc_all_processes!(settings)
+# Returns how many processes collected. `pids`: the processes to collect on, all of them by default.
+function gc_all_processes!(settings, pids = procs())
     mb = get(settings, "Worker GC threshold MB", nothing)
     threshold = mb === nothing ? nothing : round(Int64, mb * 2^20)
-    pids = procs()
     collected = Vector{Bool}(undef, length(pids))
     @sync for (i, pid) in enumerate(pids)
         @async collected[i] = remotecall_fetch(_gc_if_allocated, pid, threshold)
@@ -707,45 +741,17 @@ function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vec
         capacity_line::Vector{Float64};
         minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
 
-    block_results = Array{Dict{String, Any},4}(undef, size(SPs)...)
-    if on_workers(SPs)
-        _check_worker_set(SPs)
-        pids = workers()
-        scenario_keys = [Tuple(I) for I in CartesianIndices(SPs)]
-
-        @sync for scenario_key in scenario_keys
-            @async begin
-                if !haskey(MASTER_SCENARIO_TO_WORKER, scenario_key)
-                    error("Subproblem $(scenario_key) has no worker assignment. Call build_all_subproblems() before run_all_subproblems().")
-                end
-                pid = MASTER_SCENARIO_TO_WORKER[scenario_key]
-                if !(pid in pids)
-                    error("Assigned worker $(pid) for subproblem $(scenario_key) is not active. Rebuild subproblems with build_all_subproblems().")
-                end
-                worker_keys = get(MASTER_WORKER_SP_KEYS, pid, Set{SubproblemKey}())
-                if !(scenario_key in worker_keys)
-                    error("Subproblem $(scenario_key) is not cached on worker $(pid). Call build_all_subproblems() before run_all_subproblems().")
-                end
-                block_results[scenario_key...] = @fetchfrom pid _run_cached_subproblem!(scenario_key, capacity, capacity_line, minimal_payload)
-
-            end
-        end
-        gc_all_processes!(settings)
-    else
-        if scenario_dims(SPs) == (1, 1, 1)
-            @info("One scenario loaded, running on main process")
-        end
-        set_capacity_parameters!(SPs, capacity, capacity_line)
-        for I in CartesianIndices(SPs)
-            block_results[I] = run_subproblem(SPs.models[I], inputs, settings; minimal_payload=minimal_payload)
-        end
-    end
-    return merge_block_results(block_results)
+    on_workers(SPs) && return only(run_subproblems_batch(SPs, inputs, settings, [capacity], [capacity_line]; minimal_payload = minimal_payload))
+    scenario_dims(SPs) == (1, 1, 1) && @info("One scenario loaded, running on main process")
+    set_capacity_parameters!(SPs, capacity, capacity_line)
+    return merge_block_results([run_subproblem(SP, inputs, settings; minimal_payload = minimal_payload) for SP in SPs.models])
 end
 
 # run_all_subproblems for a batch of capacity points. Subproblems stay on the workers that
 # own them (build_all_subproblems); each worker gets ONE call that loops over the batch for its
 # own subproblems, so no two in-flight calls share a cached model and no per-point GC/dispatch.
+# When other processes solve this set too (SPs.turn), the whole round, the workers' garbage collection
+# included, happens in this process's turn.
 # Returns one S × F × K results array per point, identical to run_all_subproblems' output.
 function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities::Vector{Vector{Float64}},
         capacity_lines::Vector{Vector{Float64}};
@@ -757,18 +763,18 @@ function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities:
     end
     _check_worker_set(SPs)
     block_results = [Array{Dict{String, Any},4}(undef, size(SPs)...) for _ in 1:n]
-    owned = Dict(pid => sort!(collect(keys_set)) for (pid, keys_set) in MASTER_WORKER_SP_KEYS if pid in workers() && !isempty(keys_set))
-    n_owned = sum(length, values(owned); init = 0)
-    n_owned == length(SPs) || error("run_subproblems_batch: workers own $(n_owned) of $(length(SPs)) subproblems. Call build_all_subproblems() first.")
-    @sync for (pid, scenario_keys) in owned
-        @async begin
-            out = remotecall_fetch(_run_cached_batch!, pid, scenario_keys, capacities, capacity_lines, minimal_payload)
-            for i in 1:n, (j, key) in enumerate(scenario_keys)
-                block_results[i][key...] = out[i][j]
+    with_turn(SPs.turn) do
+        @sync for (pid, scenario_keys) in SPs.owners
+            @async begin
+                out = remotecall_fetch(_run_cached_batch!, pid, SPs.build_id, scenario_keys, capacities, capacity_lines, minimal_payload)
+                for i in 1:n, (j, key) in enumerate(scenario_keys)
+                    block_results[i][key...] = out[i][j]
+                end
             end
         end
+        SPs.turn === nothing ? gc_all_processes!(settings) : gc_all_processes!(settings, collect(keys(SPs.owners)))
     end
-    gc_all_processes!(settings)
+    SPs.turn === nothing || gc_all_processes!(settings, [myid()])   # own garbage, without holding up the workers
     return [merge_block_results(r) for r in block_results]
 end
 
