@@ -149,13 +149,13 @@ function pool_optimality_cuts(pool, MP::Model, settings::Dict; slopes::Bool = tr
     end
     for (n, con) in pool.live
         startswith(n, "optimality_cut_") || continue
-        obj = constraint_object(con)
-        add_row!(obj.func.terms, MOI.constant(obj.set) - obj.func.constant, n)
+        terms, b = cut_row(con)
+        add_row!(((VariableRef(MP, term.variable), term.coefficient) for term in terms), b, n)
     end
     for j in eachindex(pool.names)
         (pool.alive[j] && startswith(pool.names[j], "optimality_cut_")) || continue
-        rng = pool.colptr[j]:(pool.colptr[j + 1] - 1)
-        add_row!(((pool.vars[pool.rowval[k]], pool.nzval[k]) for k in rng), pool.b[j], pool.names[j])
+        row = Iterators.flatten((((pool.alpha_vars[pool.alpha_of[j]], pool.alpha_coeff[j]),), zip(pool.x_vars, cut_slopes(pool, j))))
+        add_row!(row, pool.b[j], pool.names[j])
     end
     return cuts, skipped
 end

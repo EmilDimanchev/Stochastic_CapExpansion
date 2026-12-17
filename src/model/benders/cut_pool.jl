@@ -1,5 +1,3 @@
-using SparseArrays
-
 export CutPool, seed!, separate!, prune!, add_cuts!, trim_cuts!, count_live_cuts
 
 #=====================================
@@ -10,20 +8,24 @@ One object owns every Benders cut (optimality_cut_*, one per subproblem) built a
 shared master problem, across every solve that reuses it (the risk-weight anchors and every
 MGA vector's budget/cap solves). Each cut is either
   - live:     a constraint in MP right now (`live`, name => ConstraintRef), or
-  - archived: removed from MP and stored as one column of a sparse matrix (below).
+  - archived: removed from MP and stored as one column of a matrix (below).
 
 The Benders loops use three operations:
   seed!     - start of each solve: choose which cuts are live at the first MP solve
   separate! - every MP solve: solve, then bring back archived cuts the solution violates
   prune!    - after every MP solve: archive live cuts that haven't bound for `window` iterations
 
-Archive layout. Every cut is a scalar `a'v >= b` over MP variables v (x, x_line, alpha).
-Column j of the matrix Aᵀ holds the a of archived cut j over the pool's variable columns
-(`vars`), and b[j] its RHS - an exact copy of the constraint, so restoring it is lossless.
-The matrix is stored as raw CSC vectors (colptr/rowval/nzval) so archiving a cut is a cheap
-append; restored cuts are only flagged dead in `alive` and are compacted away later. This
-lets separate! check every archived cut at once with a single Aᵀ'v product instead of a
-per-cut JuMP evaluation.
+Archive layout. Every cut bounds one subproblem's cost estimate by a plane in the capacities X = [x; x_line]:
+    a'X + c·alpha_i >= b
+Archived cut j is column j of the dense matrix `slopes` (a), with i, c and b in `alpha_of`, `alpha_coeff`
+and `b`: an exact copy of the constraint, so restoring it is lossless. Nearly every cut has a nonzero
+slope for every capacity, so dense storage takes half the memory of a sparse matrix and separate! checks
+the whole archive with one dense matrix-vector product. Archiving a cut appends a column; restored cuts
+are only flagged dead in `alive` and are compacted away later.
+
+Cuts move between MP and the archive as rows of MathOptInterface functions (add_cut_rows!, cut_row), not
+JuMP expressions: building a JuMP expression per cut took more time than sending a whole round of
+subproblem results between processes (tests/cut_bookkeeping_benchmark.jl).
 
 Seeding ("Seed scope"). `group` is the MGA vector index (0 for the anchor sweep). `bound_cur`
 holds cuts that have bound at some point during the current group, `bound_prev` the previous
@@ -46,12 +48,14 @@ mutable struct CutPool
     cfg::Dict{String, Any}                  # settings["Cut settings"]
     live::Dict{String, ConstraintRef}       # cuts currently in MP
 
-    # Archive: column j is cut names[j], a'v >= b[j], with a in colptr/rowval/nzval
-    vars::Vector{VariableRef}               # matrix row -> MP variable
-    col::Dict{VariableRef, Int}             # MP variable -> matrix row
-    colptr::Vector{Int}
-    rowval::Vector{Int}
-    nzval::Vector{Float64}
+    # Archive: column j is cut names[j] (see "Archive layout"). The variable lists are MP's, filled in the
+    # first time the pool archives a cut or takes one in (_use_master!).
+    x_vars::Vector{VariableRef}             # X = [x; x_line]
+    alpha_vars::Vector{VariableRef}         # alpha, column-major
+    position::Dict{MOI.VariableIndex, Int}  # of a variable in [x_vars; alpha_vars]
+    slopes::Vector{Float64}                 # length(X) entries per cut, one cut after the other
+    alpha_of::Vector{Int}                   # position in alpha_vars
+    alpha_coeff::Vector{Float64}
     b::Vector{Float64}
     names::Vector{String}
     alive::BitVector                        # false once a column has been restored or trimmed
@@ -84,7 +88,7 @@ function CutPool(settings::Dict)
     end
     cfg["Seed scope"] in SEED_SCOPES || error("Cut settings: unknown \"Seed scope\" $(repr(cfg["Seed scope"])). Choose one of $(join(repr.(SEED_SCOPES), ", ")).")
     return CutPool(cfg, Dict{String, ConstraintRef}(),
-                   VariableRef[], Dict{VariableRef, Int}(), [1], Int[], Float64[], Float64[], String[], falses(0), Dict{String, Int}(),
+                   VariableRef[], VariableRef[], Dict{MOI.VariableIndex, Int}(), Float64[], Int[], Float64[], Float64[], String[], falses(0), Dict{String, Int}(),
                    Dict{String, Tuple{Int, Int}}(), 0, Dict{String, Int}(),
                    -1, Set{String}(), Set{String}(), Set{String}())
 end
@@ -115,11 +119,67 @@ Archive / restore (private)
 
 =====================================#
 
-# The archive matrix row of MP variable v, adding a row the first time v appears in a cut
-function _row!(pool::CutPool, v::VariableRef)
-    return get!(pool.col, v) do
-        push!(pool.vars, v)
-        length(pool.vars)
+# Adds the rows f >= b to MP in one call, under `names`, and returns name => ConstraintRef. Same rows as
+# @constraint would add, without building a JuMP expression for each: at 16 zones a cut has 374 terms
+# and a run moves tens of millions of cuts in and out of the master, where that took ~70 times as
+# long (tests/cut_bookkeeping_benchmark.jl).
+function add_cut_rows!(MP::Model, functions::Vector{MOI.ScalarAffineFunction{Float64}}, rhs::Vector{Float64}, names::Vector{String})
+    isempty(names) && return Dict{String, ConstraintRef}()
+    solver = backend(MP)
+    indices = MOI.add_constraints(solver, functions, MOI.GreaterThan.(rhs))
+    MP.is_model_dirty = true        # as JuMP's add_constraint does: the last solution no longer belongs to this model
+    for (i, n) in zip(indices, names)
+        MOI.set(solver, MOI.ConstraintName(), i, n)
+    end
+    return Dict{String, ConstraintRef}(n => ConstraintRef(MP, i, ScalarShape()) for (i, n) in zip(indices, names))
+end
+
+# A live cut's row a'v >= b as (terms, b), read from MP's stored model without a JuMP expression
+function cut_row(con::ConstraintRef)
+    f = MOI.get(backend(con.model), MOI.ConstraintFunction(), index(con))
+    set = MOI.get(backend(con.model), MOI.ConstraintSet(), index(con))
+    return f.terms, MOI.constant(set) - f.constant
+end
+
+# Ties the pool to the master its cuts belong to: which of MP's variables is which row of the archive
+function _use_master!(pool::CutPool, MP::Model)
+    isempty(pool.alpha_vars) || return pool
+    pool.x_vars = vcat(vec(collect(MP[:x])), vec(collect(MP[:x_line])))
+    pool.alpha_vars = vec(collect(MP[:alpha]))
+    pool.position = Dict(index(v) => i for (i, v) in enumerate(vcat(pool.x_vars, pool.alpha_vars)))
+    return pool
+end
+
+# The archive as a length(X) × n matrix, without copying
+slope_matrix(pool::CutPool) = reshape(view(pool.slopes, :), length(pool.x_vars), length(pool.b))
+cut_slopes(pool::CutPool, j::Int) = view(pool.slopes, (j-1)*length(pool.x_vars)+1:j*length(pool.x_vars))
+
+# Appends a cut's row, as cut_row gives it, to (slopes, alpha_of, alpha_coeff)
+function _append_row!(slopes, alpha_of, alpha_coeff, pool::CutPool, terms)
+    n_x, start = length(pool.x_vars), length(slopes)
+    resize!(slopes, start + n_x)
+    slopes[start+1:end] .= 0.0
+    estimate, coeff = 0, 0.0
+    for term in terms
+        i = pool.position[term.variable]
+        if i <= n_x
+            slopes[start+i] += term.coefficient
+        else
+            estimate == 0 || estimate == i - n_x || error("A cut has more than one cost estimate (alpha), which the cut archive can't hold.")
+            estimate, coeff = i - n_x, coeff + term.coefficient
+        end
+    end
+    push!(alpha_of, max(estimate, 1))       # a row without one (its subproblem didn't solve) has coefficient 0
+    push!(alpha_coeff, coeff)
+    return nothing
+end
+
+# Names appended columns (their slopes, alpha and b are already in) and marks them archived
+function _register_columns!(pool::CutPool, names)
+    for n in names
+        push!(pool.names, n)
+        push!(pool.alive, true)
+        pool.colof[n] = length(pool.names)
     end
 end
 
@@ -136,24 +196,15 @@ end
 # Cuts are removed outright rather than masked with a huge RHS: -1e6 rows next to ~1e5-scale
 # rows is the bad row-bound ratio that drove level-set regularization to numerical infeasibility.
 function _archive!(pool::CutPool, MP::Model, cut_names)
-    cons = ConstraintRef[]
-    for n in cut_names
-        con = pop!(pool.live, n, nothing)
-        con === nothing && continue
-        obj = constraint_object(con)
-        # Sort by row so each column is a valid CSC column (rows ascending)
-        entries = sort!([(_row!(pool, v), c) for (v, c) in obj.func.terms]; by = first)
-        for (r, c) in entries
-            push!(pool.rowval, r)
-            push!(pool.nzval, c)
-        end
-        push!(pool.colptr, length(pool.rowval) + 1)
-        push!(pool.b, MOI.constant(obj.set) - obj.func.constant)
-        push!(pool.names, n)
-        push!(pool.alive, true)
-        pool.colof[n] = length(pool.names)
-        push!(cons, con)
+    _use_master!(pool, MP)
+    names = [n for n in cut_names if haskey(pool.live, n)]
+    cons = [pop!(pool.live, n) for n in names]
+    for con in cons
+        terms, rhs = cut_row(con)
+        _append_row!(pool.slopes, pool.alpha_of, pool.alpha_coeff, pool, terms)
+        push!(pool.b, rhs)
     end
+    _register_columns!(pool, names)
     isempty(cons) || (log_phase("delete $(length(cons)) cuts from MP"); delete(MP, cons))
     return length(cons)
 end
@@ -162,16 +213,17 @@ end
 # columns dead. Compacts the archive once dead columns are the majority, so the separation
 # product never does more than ~2x the necessary work.
 function _restore!(pool::CutPool, MP::Model, cols)
+    cols = filter(j -> pool.alive[j], unique(cols))
+    x_index, alpha_index = index.(pool.x_vars), index.(pool.alpha_vars)
+    function row(j)
+        terms = [MOI.ScalarAffineTerm(a, v) for (a, v) in zip(cut_slopes(pool, j), x_index)]
+        push!(terms, MOI.ScalarAffineTerm(pool.alpha_coeff[j], alpha_index[pool.alpha_of[j]]))
+        return MOI.ScalarAffineFunction(terms, 0.0)
+    end
+    merge!(pool.live, add_cut_rows!(MP, MOI.ScalarAffineFunction{Float64}[row(j) for j in cols], pool.b[cols], pool.names[cols]))
     for j in cols
-        pool.alive[j] || continue
-        expr = AffExpr(0.0)
-        for k in pool.colptr[j]:pool.colptr[j+1]-1
-            add_to_expression!(expr, pool.nzval[k], pool.vars[pool.rowval[k]])
-        end
-        n = pool.names[j]
-        pool.live[n] = add_constraint(MP, ScalarConstraint(expr, MOI.GreaterThan(pool.b[j])), n)
         pool.alive[j] = false
-        delete!(pool.colof, n)
+        delete!(pool.colof, pool.names[j])
     end
     2 * n_archived(pool) < length(pool.names) && _compact!(pool)
     return pool
@@ -180,32 +232,28 @@ end
 # Drops dead columns from the archive.
 function _compact!(pool::CutPool)
     keep = findall(pool.alive)
-    colptr, rowval, nzval = [1], Int[], Float64[]
-    for j in keep
-        rng = pool.colptr[j]:pool.colptr[j+1]-1
-        append!(rowval, view(pool.rowval, rng))
-        append!(nzval, view(pool.nzval, rng))
-        push!(colptr, length(rowval) + 1)
-    end
-    pool.colptr, pool.rowval, pool.nzval = colptr, rowval, nzval
+    pool.slopes = vec(slope_matrix(pool)[:, keep])
+    pool.alpha_of, pool.alpha_coeff = pool.alpha_of[keep], pool.alpha_coeff[keep]
     pool.b, pool.names = pool.b[keep], pool.names[keep]
     pool.alive = trues(length(keep))
     pool.colof = Dict(n => j for (j, n) in enumerate(pool.names))
     return pool
 end
 
-# Relative violation of every archived cut at the variable values v (dead columns -> -Inf).
-function archive_violations(pool::CutPool, v::AbstractVector{Float64})
-    At = SparseMatrixCSC(length(pool.vars), length(pool.b), pool.colptr, pool.rowval, pool.nzval)
-    viol = (pool.b .- At' * v) ./ max.(1.0, abs.(pool.b))
-    viol[.!pool.alive] .= -Inf
+# Relative violation of every archived cut at capacities X and cost estimates alpha, in the order of
+# x_vars and alpha_vars (dead columns -> -Inf).
+function archive_violations(pool::CutPool, X::AbstractVector{Float64}, alpha::AbstractVector{Float64})
+    viol = slope_matrix(pool)' * X
+    for j in eachindex(viol)
+        viol[j] = pool.alive[j] ? (pool.b[j] - viol[j] - pool.alpha_coeff[j]*alpha[pool.alpha_of[j]]) / max(1.0, abs(pool.b[j])) : -Inf
+    end
     return viol
 end
 
 # Columns of the (at most n) most violated archived cuts with relative violation above tol,
 # most violated first.
-function most_violated(pool::CutPool, v::AbstractVector{Float64}, tol::Real, n::Int)
-    viol = archive_violations(pool, v)
+function most_violated(pool::CutPool, X::AbstractVector{Float64}, alpha::AbstractVector{Float64}, tol::Real, n::Int)
+    viol = archive_violations(pool, X, alpha)
     violated = findall(>(tol), viol)
     return violated[partialsortperm(viol[violated], 1:min(n, length(violated)); rev = true)]
 end
@@ -250,7 +298,7 @@ function separate!(pool::CutPool, MP::Model, settings::Dict, risk_aversion_weigh
     restored, rounds, t_check, t_extra_mp = 0, 0, 0.0, 0.0
     while rounds < max_rounds && n_archived(pool) > 0
         t = time()
-        violated = most_violated(pool, value.(pool.vars), tol, per_round)
+        violated = most_violated(pool, value.(pool.x_vars), value.(pool.alpha_vars), tol, per_round)
         t_check += time() - t
         isempty(violated) && break
         _restore!(pool, MP, violated)
@@ -282,13 +330,15 @@ function prune!(pool::CutPool, MP::Model, iteration::Int, window::Int)
     tol = pool.cfg["Binding tolerance"]
     to_archive = String[]
     empty!(pool.bound_last)
-    for (n, con) in pool.live
+    names, cons = collect(keys(pool.live)), collect(values(pool.live))
+    duals = MOI.get(backend(MP), MOI.ConstraintDual(), index.(cons))    # all at once: dual(con) checks the model's state for every cut
+    for (n, dual_value) in zip(names, duals)
         is_new = !haskey(pool.last_bound_iter, n)
         if is_new
             pool.last_bound_iter[n] = iteration
             _stamp!(pool, n)
         end
-        if dual(con) >= tol
+        if dual_value >= tol
             pool.last_bound_iter[n] = iteration
             _stamp!(pool, n; bound = true)
             push!(pool.bound_cur, n)
@@ -316,11 +366,11 @@ function trim_cuts!(MP::Model, pool::CutPool)
         return (0, 0)
     end
     names = vcat(collect(keys(pool.live)), collect(keys(pool.colof)))
-    stat(n) = get(pool.stats, n, (pool.clock, pool.clock))
+    stats = [get(pool.stats, n, (pool.clock, pool.clock)) for n in names]      # looked up once, not at every comparison
     if rule == "recent_binding"
-        sort!(names; by = n -> (stat(n)[2], stat(n)[1]), rev = true)
+        names = names[sortperm([(last_bound, created) for (created, last_bound) in stats]; rev = true)]
     elseif rule == "earliest"
-        sort!(names; by = n -> stat(n)[1])
+        names = names[sortperm(first.(stats))]
     else
         error("Unknown cut trim rule \"$rule\". Choose \"recent_binding\" or \"earliest\".")
     end

@@ -155,23 +155,20 @@ function add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_li
     R = length(MP[:x])
     L = length(MP[:x_line])
 
-    SP_obj = SP_obj./scaling_factor_cost
-    cap_dual = cap_dual./scaling_factor_cost
-    line_dual = line_dual./scaling_factor_cost
-
-    # Capture the ConstraintRefs JuMP hands back from constraint creation so callers can
-    # cache them (name => ConstraintRef) instead of later paying for constraint_by_name,
-    # which forces MathOptInterface to rebuild its entire name index (see CutPool).
-    new_cut_refs = Dict{String, ConstraintRef}()
-    opt_cuts = @constraint(MP, [s in 1:S, f in 1:F, k in 1:K, b in 1:B],
-                           coeffs[s,f,k,b]*MP[:alpha][s,f,k,b] >= SP_obj[s,f,k,b]
-                                                                  + sum(cap_dual[r,s,f,k,b]*(MP[:x][r]-x_prev[r]) for r in 1:R)
-                                                                  + sum(line_dual[l,s,f,k,b]*(MP[:x_line][l]-x_prev_line[l]) for l in 1:L),
-                           base_name = "optimality_cut_"*case*"_"*string(iteration)*"_")
-    for con in opt_cuts
-        new_cut_refs[name(con)] = con
+    # The row of subproblem (s,f,k,b), with slopes g (capacity and line duals) taken at x̂ = (x_prev, x_prev_line):
+    #   coeff·alpha - g'x >= SP_obj - g'x̂
+    x_vars, alpha_vars = index.(vcat(vec(MP[:x]), vec(MP[:x_line]))), index.(MP[:alpha])
+    x_hat = vcat(x_prev, x_prev_line)
+    functions, rhs, names = MOI.ScalarAffineFunction{Float64}[], Float64[], String[]
+    for I in CartesianIndices(MP[:alpha])
+        slopes = vcat(view(cap_dual, :, I), view(line_dual, :, I)) ./ scaling_factor_cost
+        terms = [MOI.ScalarAffineTerm(-slopes[i], x_vars[i]) for i in 1:R+L]
+        push!(terms, MOI.ScalarAffineTerm(Float64(coeffs[I]), alpha_vars[I]))
+        push!(functions, MOI.ScalarAffineFunction(terms, 0.0))
+        push!(rhs, SP_obj[I]/scaling_factor_cost - dot(slopes, x_hat))
+        push!(names, "optimality_cut_$(case)_$(iteration)_[$(join(Tuple(I), ","))]")
     end
-    return new_cut_refs
+    return add_cut_rows!(MP, functions, rhs, names)     # name => ConstraintRef, which the caller keeps (see CutPool)
 end
 
 #=====================================

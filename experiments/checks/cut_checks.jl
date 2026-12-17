@@ -144,9 +144,10 @@ function test_cut_pool(test_index = "cut_pool")
     # Manual violation of cut n at variable values val (VariableRef -> Float64)
     manual_viol(n, val) = ((terms, rhs) = sigs[n]; (rhs - sum(c * val[v] for (v, c) in terms)) / max(1.0, abs(rhs)))
     function check_violations(label)
-        v = randn(MersenneTwister(7), length(pool.vars)) .* 100
-        val = Dict(zip(pool.vars, v))
-        viol = archive_violations(pool, v)
+        rng = MersenneTwister(7)
+        v = (randn(rng, length(pool.x_vars)) .* 100, randn(rng, length(pool.alpha_vars)) .* 100)
+        val = Dict(zip(vcat(pool.x_vars, pool.alpha_vars), vcat(v...)))
+        viol = archive_violations(pool, v...)
         for (n, j) in pool.colof
             @assert isapprox(viol[j], manual_viol(n, val); rtol = 1e-10, atol = 1e-10) "vectorised violation of $n differs ($label)"
         end
@@ -169,7 +170,7 @@ function test_cut_pool(test_index = "cut_pool")
 
     # --- most_violated: above tol, most violated first, capped ---
     tol, cap = 1e-6, 25
-    picked = most_violated(pool, v, tol, cap)
+    picked = most_violated(pool, v..., tol, cap)
     n_above = count(>(tol), viol)
     @assert length(picked) == min(cap, n_above)
     @assert issorted(viol[picked]; rev = true) "most_violated is not most-violated-first"
@@ -180,7 +181,7 @@ function test_cut_pool(test_index = "cut_pool")
     pool.cfg["Max rounds"] = 50
     output, sep = separate!(pool, MP, settings, settings["Risk aversion weight"])
     @assert sep.rounds < pool.cfg["Max rounds"] "separation should finish well inside 50 rounds here"
-    @assert maximum(archive_violations(pool, value.(pool.vars)); init = -Inf) <= pool.cfg["Separation tolerance"] "separate! left an archived cut violated"
+    @assert maximum(archive_violations(pool, value.(pool.x_vars), value.(pool.alpha_vars)); init = -Inf) <= pool.cfg["Separation tolerance"] "separate! left an archived cut violated"
     @assert all(s -> s.restored <= cuts_per_round(pool, MP) * s.rounds, [sep])
     @info("separate! restored $(sep.restored) cuts in $(sep.rounds) rounds; nothing archived is violated at the final MP solution.")
 
