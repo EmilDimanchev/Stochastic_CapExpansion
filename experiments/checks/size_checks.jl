@@ -7,7 +7,9 @@ Size of the monolithic (extensive-form) equivalent of the Benders decomposition,
 The monolith is the master's capacity variables (x, x_line) and their bound rows, plus one copy of the
 operating problem per scenario. alpha is left out (the operating costs go straight into the objective),
 and so are each subproblem's fixed copies of x and x_line, which are the master's own variables there.
-"Constraints" are rows of the constraint matrix; variable bounds and fixings are not counted.
+"Constraints" are rows of the constraint matrix; variable bounds and fixings are not counted. The
+subproblems hold their capacity limits as bounds (CapacityBounds), which only works because capacity is
+fixed there. In the monolith it's a variable, so those limits are added back as rows.
 Time blocks ("Subproblems per scenario") don't change the monolith, so one subproblem per scenario is built.
 
 Subproblem sizes are the same in every scenario (demand and gas only change the RHS and costs), so one
@@ -24,6 +26,15 @@ test_monolithic_size checks the counts against the formulation in build_subprobl
 
 _matrix_rows(model) = num_constraints(model; count_variable_in_set_constraints = false)
 _matrix_nonzeros(model) = count(!iszero, JuMP.lp_matrix_data(model).A)
+
+# Rows and nonzeros of a subproblem's capacity limits once capacity is a variable: one row per generation
+# and storage limit and two per flow, each linking two variables (one where availability is zero)
+function _capacity_limit_size(SP)
+    bounds = SP.ext[:Capacity_bounds]
+    n_limits = length(SP[:g]) + (haskey(SP, :e) ? 3*length(SP[:e]) : 0)
+    n_flow_rows = 2*length(bounds.flows)
+    return (rows = n_limits + n_flow_rows, nonzeros = n_limits + length(bounds.variables) + 2*n_flow_rows)
+end
 
 function monolithic_size(folder::String; profile::Union{Nothing,String} = nothing, settings = load_settings(folder; profile = profile), verbose::Bool = true)
     settings = deepcopy(settings)
@@ -48,9 +59,9 @@ function monolithic_size(folder::String; profile::Union{Nothing,String} = nothin
     sp_nonzeros = 0
     for (s, f, k) in unique(vcat([(1, 1, k) for k in 1:K], [(S, F, 1), (S, 1, K), (1, F, K)]))
         SP = build_subproblem(inputs, settings, [s, f, k])
-        sizes[(s, f, k)] = (num_variables(SP) - R - L, _matrix_rows(SP))
+        sizes[(s, f, k)] = (num_variables(SP) - R - L, _matrix_rows(SP) + _capacity_limit_size(SP).rows)
         if (s, f) == (1, 1)
-            sp_nonzeros += _matrix_nonzeros(SP) * S * F # SP coefficients on x, x_line stay: they link to the master
+            sp_nonzeros += (_matrix_nonzeros(SP) + _capacity_limit_size(SP).nonzeros) * S * F # SP coefficients on x, x_line stay: they link to the master
         end
         SP = nothing
         GC.gc()

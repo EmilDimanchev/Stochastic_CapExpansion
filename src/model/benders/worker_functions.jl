@@ -195,6 +195,41 @@ subproblem_gurobi_attributes(settings) = [
     "BarConvTol" => 1e-5, "OptimalityTol" => 1e-5, "FeasibilityTol" => 1e-5,
     "Threads" => get(settings, "Subproblem threads", 1)]
 
+# A subproblem's limits of the form variable <= factor × capacity (generation, state of charge, charging,
+# discharging and line flows), held as variable bounds rather than constraint rows: the same LP with
+# far fewer rows, so a smaller basis for warm-started simplex. set_subproblem_capacity! sets the bounds, and
+# capacity_duals adds their duals to those of the rows that still hold x.
+const UpperBoundIndex = MOI.ConstraintIndex{MOI.VariableIndex, MOI.LessThan{Float64}}
+const LowerBoundIndex = MOI.ConstraintIndex{MOI.VariableIndex, MOI.GreaterThan{Float64}}
+struct CapacityBounds
+    # Limit i: variables[i] <= factors[i] × the capacity of resource resources[i], and the index of that bound
+    variables::Vector{VariableRef}
+    factors::Vector{Float64}
+    resources::Vector{Int}
+    upper::Vector{UpperBoundIndex}
+    # Flow i, on line lines[i]: |flows[i]| <= (existing_lines + x_line)[line] × flow_factor. Empty with one zone
+    flows::Vector{VariableRef}
+    lines::Vector{Int}
+    flow_upper::Vector{UpperBoundIndex}
+    flow_lower::Vector{LowerBoundIndex}
+    existing_lines::Vector{Float64}   # MW
+    flow_factor::Float64
+    # Capacities the bounds are set to now (MW), so a solve only touches those that changed
+    capacity::Vector{Float64}
+    capacity_line::Vector{Float64}
+end
+
+# `limits` has one (variable, factor, resource) per limit; `flow` is T × L, or nothing with one zone. Every
+# variable must already have its bounds, at zero.
+function CapacityBounds(limits::Vector, flow, existing_lines, flow_factor, n_resources)
+    variables = VariableRef[l[1] for l in limits]
+    flows = flow === nothing ? VariableRef[] : vec(flow)
+    lines = flow === nothing ? Int[] : [l for l in axes(flow, 2) for _ in axes(flow, 1)]
+    return CapacityBounds(variables, [l[2] for l in limits], [l[3] for l in limits], index.(UpperBoundRef.(variables)),
+                          flows, lines, index.(UpperBoundRef.(flows)), index.(LowerBoundRef.(flows)),
+                          existing_lines, flow_factor, fill(NaN, n_resources), fill(NaN, length(existing_lines)))
+end
+
 # The SP works on hours (a whole number of representative periods, see subproblem_blocks), indexed
 # locally as 1:length(hours). Each period keeps its own storage wrap and energy limit.
 function build_subproblem(inputs, settings, scenario_index::AbstractVector; hours::UnitRange{Int} = 1:inputs["Number of periods"])
@@ -312,8 +347,10 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     # Model formulation
     # ~~~
 
+    # Generation, storage and flows are limited by capacity through their bounds (see CapacityBounds),
+    # which are zero until set_subproblem_capacity! sets them.
     # Generation
-    @variable(ED, g[r in 1:G, t in 1:T] >= 0) # MWh
+    @variable(ED, 0 <= g[r in 1:G, t in 1:T] <= 0) # MWh
     # Capacities are fixed variables, set with set_subproblem_capacity!. Not JuMP Parameters: no solver
     # here supports MOI.Parameter natively, and the bridge that stands in for it can't change a value in
     # place, so every new value made JuMP drop the solver model and copy the whole LP in again (no warm
@@ -329,10 +366,10 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
 
     if storage_flag
         # One set per storage resource (rows of Resources_storage.csv)
-        @variable(ED, z_dch[o in 1:O, t in 1:T] >= 0)
-        @variable(ED, z_ch[o in 1:O, t in 1:T] >= 0)
+        @variable(ED, 0 <= z_dch[o in 1:O, t in 1:T] <= 0)
+        @variable(ED, 0 <= z_ch[o in 1:O, t in 1:T] <= 0)
         # State of charge
-        @variable(ED, e[o in 1:O, t in 1:T] >= 0)
+        @variable(ED, 0 <= e[o in 1:O, t in 1:T] <= 0)
         # Primal feasibility
 
         for o in 1:O, i in 1:n_periods
@@ -346,11 +383,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
         end
 
 
-        # Energy balance for the remaining periods
-        @constraint(ED, energy_limit[o in 1:O, t in 1:T], e[o, t] <= (1/N[o])*x[G+o])
-        @constraint(ED, charge_limit_rate[o in 1:O, t in 1:T], z_ch[o, t] <= x[G+o])
-
-        @constraint(ED, discharge_limit_rate[o in 1:O, t in 1:T], z_dch[o, t] <= x[G+o])
+        # Charging and discharging share the power capacity
         @constraint(ED, charge_discharge_balance[o in 1:O, t in 1:T], z_dch[o, t] + z_ch[o, t] <= x[G+o])
     end
 
@@ -362,8 +395,6 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     @expression(ED, served_demand[seg in 1:nse_segs, t in 1:T, z in 1:Z], max_nse[seg]*demand[t,z] - y[seg,t,z])
     @expression(ED, total_benefit[t in 1:T, z in 1:Z], price_nse[1]*demand_base[t,z] + sum(price_nse[seg]*served_demand[seg,t,z] for seg in 2:nse_segs))
 
-    # Capacity limit on generation
-    @constraint(ED, capacity_limit[r in 1:G, t in 1:T], g[r,t] <= x[r]*availability[t,r])
     # Energy-limited generators (e.g. hydro): output over each representative period can't exceed
     # the fraction of what full capacity would produce, however it's shaped within the period
     energy_fractions = inputs["Energy limit fractions"]
@@ -371,10 +402,17 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     @constraint(ED, generation_energy_limit[r in findall(<(1.0), energy_fractions), i in 1:n_periods],
         sum(g[r,t] for t in period_hours[i]) <= energy_fractions[r]*length(period_hours[i])*x[r])
     if Z > 1
-        @variable(ED, flow[t in 1:T, l in 1:L])
-        @constraint(ED, transmission_limit[t in 1:T, l in 1:L], flow[t,l] <= (line_capacity_existing[l] + x_line[l])/scaling_factor_demand)
-        @constraint(ED, transmission_limit_negative[t in 1:T, l in 1:L], flow[t,l] >= -(line_capacity_existing[l] + x_line[l])/scaling_factor_demand)
+        @variable(ED, 0 <= flow[t in 1:T, l in 1:L] <= 0) # either sign, within the line's capacity
     end
+
+    # Limits on each variable: generation by capacity × availability, storage power by capacity, state of
+    # charge by capacity × duration. Hours with no availability keep their bound of zero.
+    limits = [(g[r,t], Float64(availability[t,r]), r) for r in 1:G for t in 1:T if availability[t,r] != 0]
+    if storage_flag
+        append!(limits, [(v[o,t], factor, G+o) for o in 1:O for (v, factor) in ((e, 1/N[o]), (z_ch, 1.0), (z_dch, 1.0)) for t in 1:T])
+    end
+    ED.ext[:Capacity_bounds] = CapacityBounds(limits, Z > 1 ? flow : nothing, Vector{Float64}(line_capacity_existing), 1/scaling_factor_demand, R)
+    set_capacity_bounds!(ED, zeros(R), zeros(L))
 
     # Power balance constraint
     @expression(ED, supply[t in 1:T, z in 1:Z], AffExpr(0.0))
@@ -455,11 +493,50 @@ function set_capacity_parameters!(SPs::SubproblemSet, capacity::Vector{Float64},
     end
 end
 
-# Capacities a subproblem is solved at (MW): a bound change on the fixed x / x_line variables, made in
-# place in the solver so the next solve can warm-start from the previous basis (prepare_subproblem_start!).
+# Moves a subproblem's capacity bounds (CapacityBounds) to the given capacities (MW). Held at zero or
+# above: the master's feasibility tolerance (1e-3) can return a slightly negative capacity, and an upper
+# bound below zero would make the subproblem infeasible. Cuts stay valid, since more capacity never costs more.
+set_capacity_bounds!(SP::Model, capacity, capacity_line) = set_capacity_bounds!(SP.ext[:Capacity_bounds]::CapacityBounds, capacity, capacity_line)
+function set_capacity_bounds!(bounds::CapacityBounds, capacity::AbstractVector{<:Real}, capacity_line::AbstractVector{<:Real})
+    changed = capacity .!= bounds.capacity
+    for (v, factor, r) in zip(bounds.variables, bounds.factors, bounds.resources)
+        changed[r] && set_upper_bound(v, max(0.0, factor*capacity[r]))
+    end
+    line_changed = capacity_line .!= bounds.capacity_line
+    for (v, l) in zip(bounds.flows, bounds.lines)
+        line_changed[l] || continue
+        limit = max(0.0, (bounds.existing_lines[l] + capacity_line[l])*bounds.flow_factor)
+        set_lower_bound(v, -limit)
+        set_upper_bound(v, limit)
+    end
+    copyto!(bounds.capacity, capacity)
+    copyto!(bounds.capacity_line, capacity_line)
+    return nothing
+end
+
+# Derivatives of a solved subproblem's objective with respect to each capacity and line expansion (model
+# units): from the rows that hold x and x_line, plus factor × dual of every bound they set. The bound duals
+# are read as one vector, since a 16-zone week has about 70,000 of them and one dual() call each took 40 ms.
+function capacity_duals(SP::Model)
+    bounds = SP.ext[:Capacity_bounds]::CapacityBounds
+    bound_duals(indices)::Vector{Float64} = isempty(indices) ? Float64[] : MOI.get(backend(SP), MOI.ConstraintDual(), indices)
+    capacity_dual, line_dual = dual.(FixRef.(SP[:x])), dual.(FixRef.(SP[:x_line]))
+    for (d, factor, r) in zip(bound_duals(bounds.upper), bounds.factors, bounds.resources)
+        capacity_dual[r] += factor*d
+    end
+    for (d_upper, d_lower, l) in zip(bound_duals(bounds.flow_upper), bound_duals(bounds.flow_lower), bounds.lines)
+        line_dual[l] += bounds.flow_factor*(d_upper - d_lower)
+    end
+    return capacity_dual, line_dual
+end
+
+# Capacities a subproblem is solved at (MW): bound changes on the fixed x / x_line variables and on the
+# variables they limit, made in place in the solver so the next solve can warm-start from the previous
+# basis (prepare_subproblem_start!). Always go through this: fixing x alone leaves those limits behind.
 function set_subproblem_capacity!(SP::Model, capacity::AbstractVector{<:Real}, capacity_line::AbstractVector{<:Real})
     fix.(SP[:x], capacity)
     fix.(SP[:x_line], capacity_line)
+    set_capacity_bounds!(SP, capacity, capacity_line)
     return SP
 end
 
@@ -733,8 +810,9 @@ function write_subproblem_results(ED::Model, inputs, settings; minimal_payload::
     nse_segs = length(max_nse)
     
     
-    output["capacity dual"] = dual.(FixRef.(ED[:x])).*settings["Scaling factor cost"]
-    output["line dual"] = dual.(FixRef.(ED[:x_line])).*settings["Scaling factor cost"]
+    capacity_dual, line_dual = capacity_duals(ED)
+    output["capacity dual"] = capacity_dual.*settings["Scaling factor cost"]
+    output["line dual"] = line_dual.*settings["Scaling factor cost"]
 
     output["SP objective"] = objective_value(ED).*(settings["Scaling factor cost"]*settings["Scaling factor demand"])
     if minimal_payload

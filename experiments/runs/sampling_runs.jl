@@ -12,6 +12,7 @@ GridFill sampler: entry points (src/model/sampling)
   test_run_settings_units()             - Della GridFill runs take their sample count from the settings files (tests/run_settings_tests.jl)
   test_cold_start_units()               - "Cold subproblem rounds": first solves from scratch, then warm starts (tests/cold_start_tests.jl)
   test_final_plan_units()               - a solve returns the plan whose convergence was checked; MGA plans meet every budget at once (tests/final_plan_tests.jl)
+  test_capacity_bounds_units()          - subproblem capacity limits as variable bounds give the same costs and cuts as rows (tests/capacity_bounds_tests.jl)
   test_nearest_distance_memory()        - memory/time of nearest_distance, full vs chunked, at Della sizes (needs ~3 GB)
   cut_export_test_laptop("cx_1")        - gridfill_test_laptop with the cut export on
 
@@ -24,6 +25,7 @@ test_run_log_units(test_index = "run_log_units") = include(joinpath(@__DIR__, ".
 test_run_settings_units(test_index = "run_settings_units") = include(joinpath(@__DIR__, "..", "..", "tests", "run_settings_tests.jl"))
 test_cold_start_units(test_index = "cold_start_units") = include(joinpath(@__DIR__, "..", "..", "tests", "cold_start_tests.jl"))
 test_final_plan_units(test_index = "final_plan_units") = include(joinpath(@__DIR__, "..", "..", "tests", "final_plan_tests.jl"))
+test_capacity_bounds_units(test_index = "capacity_bounds_units") = include(joinpath(@__DIR__, "..", "..", "tests", "capacity_bounds_tests.jl"))
 test_nearest_distance_memory(test_index = "nearest_distance_memory") = include(joinpath(@__DIR__, "..", "..", "tests", "nearest_distance_memory.jl"))
 
 # Laptop inputs, workers and subproblems. `fast` uses one gas and one weather scenario, keeping
