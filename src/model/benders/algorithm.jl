@@ -608,6 +608,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     UB_hist = []
     time_MP_hist = []
     time_SP_hist = []
+    time_wait_hist = []
 
 
     budget_types = collect(keys(budgets))
@@ -683,8 +684,10 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
     
         time_sp = time()
         outputs_sp = run_all_subproblems(SPs, inputs, settings, capacity_mix[j], line_expansion[j], minimal_payload=minimal_payload)
-        time_sp = time() - time_sp
+        time_wait = turn_wait(SPs)      # for the workers, when parallel MGA masters share them
+        time_sp = time() - time_sp - something(time_wait, 0.0)
         push!(time_SP_hist, time_sp)
+        time_wait === nothing || push!(time_wait_hist, time_wait)
 
         sp_obj_per_iter = scenario_objectives(outputs_sp, S, F, K)
         
@@ -745,7 +748,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
                        "UB: $(round(UBs[i], digits=6)), Time MP: $(round(time_mp; digits=2)) seconds, Time SP: $(round(time_sp; digits=2)) seconds")
         end
         @info(iter_line(case_name, j; gap = [t => gaps[i] for (i, t) in enumerate(budget_types)], UB = [t => UBs[i] for (i, t) in enumerate(budget_types)],
-                        time_mp = time_mp, time_sp = time_sp, sep = sep_hist[end], live = length(cut_pool.live)))
+                        time_mp = time_mp, time_sp = time_sp, time_wait = time_wait, sep = sep_hist[end], live = length(cut_pool.live)))
         push!(gap_hist, deepcopy(gaps))
         if budgets_met(gaps, settings)
             log_detail("Convergence achieved with maximum percentage gap of $((maximum(gaps)) * 100)%")
@@ -767,6 +770,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             end
             results["Time MP hist"] = time_MP_hist
             results["Time SP hist"] = time_SP_hist
+            SPs.turn === nothing || (results["Time wait hist"] = time_wait_hist)
             results["Expected Value"] = ev_final
             results["Capacity per iteration"] = [round.(row; digits=2) for row in capacity_mix]
             results["Line expansion per iteration"] = [round.(row; digits=2) for row in line_expansion]

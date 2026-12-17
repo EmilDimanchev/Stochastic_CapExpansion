@@ -23,13 +23,14 @@ Lines shared by both styles, written to be read by a person and parsed by a scri
 
   RUN| ...        run header: start time, style, workers, scenarios, run settings
   === ...         phase banners: anchors, each MGA vector, GridFill, final write, done
-  ITER| label | it j | gap g% | LB a UB b | MP t s (sep +n in r rnd) | [reg t s |] SP t s | live n
+  ITER| label | it j | gap g% | LB a UB b | MP t s (sep +n in r rnd) | [reg t s |] [wait t s |] SP t s | live n
                   one per Benders iteration, describing iterate j: the MP solve that produced it
                   (with separation rounds), the regularization solve if one ran, and the
                   sub-problem round that evaluated it. MGA solves show one gap and UB per budget
                   type ("gap T 0.05% CVaR 0.16% | UB T 51.12 CVaR 1.01e5"); their LB is the
-                  budget RHS on the SOLVE| line. `live` is the MP's live cut count at that point.
-  SOLVE| tag | label | [budget ... |] N it, gap g% | wall t s (MP, [reg,] SP, final) | cuts ... | costs
+                  budget RHS on the SOLVE| line. With parallel MGA masters, `wait` is the time spent
+                  waiting for the subproblem workers. `live` is the MP's live cut count at that point.
+  SOLVE| tag | label | [budget ... |] N it, gap g% | wall t s (MP, [reg,] [wait,] SP, final) | cuts ... | costs
                   one per converged solve, after its ITER| lines. `final` is the work after
                   convergence (MP re-solve, full-payload sub-problems, eval SPs), which the ITER|
                   times don't include. Costs are $B per year.
@@ -54,7 +55,8 @@ detail_enabled() = Logging.min_enabled_level(current_logger()) <= DETAIL
 # A PHASE| marker (see the header). Della logger only: it flushes every line it writes, and the
 # laptop style already shows the detail lines around each of these steps. (CompactLogger is defined
 # below; the check runs at call time.)
-log_phase(msg::AbstractString) = current_logger() isa CompactLogger && @info("PHASE| " * msg)
+log_phase(msg::AbstractString) = shows_phases(current_logger()) && @info("PHASE| " * msg)
+shows_phases(logger::AbstractLogger) = logger isa CompactLogger || (logger isa ForwardingLogger && logger.compact)
 
 # "Log style" from settings; settings files written before the key existed get "laptop"
 function run_log_style(settings::AbstractDict)
@@ -88,18 +90,19 @@ function elapsed_stamp(seconds::Real)
     return @sprintf("[+%02d:%02d:%02d]", s ÷ 3600, (s % 3600) ÷ 60, s % 60)
 end
 
-# Plain Info messages print as one stamped line. Warnings, errors and anything with key-value
-# pairs (e.g. exception = (e, backtrace)) are rendered by a ConsoleLogger, so nothing is lost,
-# and their continuation lines are indented under the stamp.
+# A message as text. Plain Info messages are just their text. Warnings, errors and anything with
+# key-value pairs (e.g. exception = (e, backtrace)) are rendered by a ConsoleLogger, so nothing is lost.
+function message_text(level, message, args...; kwargs...)
+    level < Logging.Warn && isempty(kwargs) && return string(message)
+    buf = IOBuffer()
+    Logging.handle_message(ConsoleLogger(buf, Logging.BelowMinLevel), level, message, args...; kwargs...)
+    return rstrip(String(take!(buf)))
+end
+
+# One stamped line per message, with continuation lines indented under the stamp
 function Logging.handle_message(logger::CompactLogger, level, message, _module, group, id, file, line; kwargs...)
     stamp = elapsed_stamp(time() - logger.start)
-    text = if level < Logging.Warn && isempty(kwargs)
-        string(message)
-    else
-        buf = IOBuffer()
-        Logging.handle_message(ConsoleLogger(buf, Logging.BelowMinLevel), level, message, _module, group, id, file, line; kwargs...)
-        rstrip(String(take!(buf)))
-    end
+    text = message_text(level, message, _module, group, id, file, line; kwargs...)
     pad = " "^(length(stamp) + 1)
     out = IOBuffer()
     for (i, ln) in enumerate(split(text, '\n'))
@@ -110,6 +113,27 @@ function Logging.handle_message(logger::CompactLogger, level, message, _module, 
     flush(stdout) # println output (e.g. @time) is block-buffered too when it goes to a file
     return nothing
 end
+
+# The logger of a parallel master (parallel_masters.jl): sends each message, as text tagged with the
+# master's number, to the main process's logger. The run then has one log, stamped, styled and flushed as
+# usual; a worker's own output would reach main's stdout unstamped and wait in its buffer.
+struct ForwardingLogger <: AbstractLogger
+    tag::String
+    min_level::LogLevel     # the main process's, so detail shows in the laptop style only
+    compact::Bool           # the main process's style is "della" (see log_phase)
+end
+ForwardingLogger(tag::AbstractString, logger::AbstractLogger = current_logger()) =
+    ForwardingLogger(tag, Logging.min_enabled_level(logger), logger isa CompactLogger)
+
+Logging.min_enabled_level(logger::ForwardingLogger) = logger.min_level
+Logging.shouldlog(::ForwardingLogger, args...) = true
+Logging.catch_exceptions(::ForwardingLogger) = true
+function Logging.handle_message(logger::ForwardingLogger, level, message, args...; kwargs...)
+    remote_do(log_forwarded, 1, level, "[$(logger.tag)] " * message_text(level, message, args...; kwargs...))
+    return nothing
+end
+# On the main process. Warnings arrive already rendered, so they're logged as Info.
+log_forwarded(level::LogLevel, text::AbstractString) = @logmsg min(level, Logging.Info) text
 
 # The logger for a "Log style": compact and stamped for "della", full detail for "laptop"
 function run_logger(style::AbstractString, stream::IO = stderr)
@@ -142,8 +166,10 @@ fmt_count(n::Integer) = n < 1000 ? string(n) : @sprintf("%.1fk", n / 1000)
 # `gap` and `UB` are numbers for a single-objective (anchor) solve, or vectors of
 # budget type => value pairs for an MGA solve. `sep` is the separate! stats of the MP solve
 # that produced this iterate; `time_reg` is nothing when no regularization solve ran.
+# `time_wait` is the wait for the subproblem workers when another MGA master was using them (nothing when
+# they aren't shared); it isn't part of `time_sp`.
 function iter_line(label::AbstractString, j::Integer;
-        gap, UB, LB = nothing, time_mp::Real, time_sp::Real, sep, live::Integer, time_reg = nothing)
+        gap, UB, LB = nothing, time_mp::Real, time_sp::Real, sep, live::Integer, time_reg = nothing, time_wait = nothing)
     parts = ["ITER| $label", "it $j"]
     if gap isa Real
         push!(parts, "gap $(fmt_pct(gap))")
@@ -154,6 +180,7 @@ function iter_line(label::AbstractString, j::Integer;
     end
     push!(parts, "MP $(fmt_secs(time_mp)) s (sep +$(sep.restored) in $(sep.rounds) rnd)")
     time_reg === nothing || push!(parts, "reg $(fmt_secs(time_reg)) s")
+    time_wait === nothing || push!(parts, "wait $(fmt_secs(time_wait)) s")
     push!(parts, "SP $(fmt_secs(time_sp)) s")
     push!(parts, "live $live")
     return join(parts, " | ")
@@ -176,6 +203,7 @@ function solve_line(tag::AbstractString, label::AbstractString, out::AbstractDic
     n_iter = length(out["Time SP hist"])
     times = ["MP $(@sprintf("%.1f", sum(out["Time MP hist"])))"]
     haskey(out, "Time Reg hist") && push!(times, "reg $(@sprintf("%.1f", sum(out["Time Reg hist"])))")
+    haskey(out, "Time wait hist") && push!(times, "wait $(@sprintf("%.1f", sum(out["Time wait hist"])))")
     push!(times, "SP $(@sprintf("%.1f", sum(out["Time SP hist"])))", "final $(@sprintf("%.1f", out["Time final"]))")
     restored = sum((s.restored for s in out["Sep hist"]); init = 0)
 
@@ -243,17 +271,18 @@ _max_pct(s::AbstractString) = maximum(_num(m[1]) for m in eachmatch(r"(-?[\d.]+(
 # elapsed stamp, so `elapsed_s` is missing there). Gaps are in percent, times in seconds.
 function parse_run_log(path::AbstractString)
     iters = DataFrame(elapsed_s = Union{Missing,Int}[], label = String[], iteration = Int[], gap_pct = Float64[], mp_s = Float64[],
-                      sep_restored = Int[], sep_rounds = Int[], reg_s = Union{Missing,Float64}[], sp_s = Float64[], live = Int[])
+                      sep_restored = Int[], sep_rounds = Int[], reg_s = Union{Missing,Float64}[], wait_s = Union{Missing,Float64}[], sp_s = Float64[], live = Int[])
     solves = DataFrame(elapsed_s = Union{Missing,Int}[], tag = String[], label = String[], iterations = Int[], gap_pct = Float64[],
-                       wall_s = Float64[], mp_s = Float64[], reg_s = Union{Missing,Float64}[], sp_s = Float64[], final_s = Float64[])
+                       wall_s = Float64[], mp_s = Float64[], reg_s = Union{Missing,Float64}[], wait_s = Union{Missing,Float64}[], sp_s = Float64[], final_s = Float64[])
     for line in eachline(path)
         if (i = findfirst("ITER| ", line)) !== nothing
             parts = split(line[last(i)+1:end], " | ")
             field = prefix -> something(findfirst(p -> startswith(p, prefix), parts), 0)
             mp = match(r"MP ([\d.]+) s \(sep \+(\d+) in (\d+) rnd\)", parts[field("MP ")])
             reg = field("reg ") == 0 ? missing : _num(match(r"reg ([\d.]+) s", parts[field("reg ")])[1])
+            wait = field("wait ") == 0 ? missing : _num(match(r"wait ([\d.]+) s", parts[field("wait ")])[1])
             push!(iters, (_stamp_seconds(line), String(parts[1]), parse(Int, split(parts[2])[2]), _max_pct(parts[3]),
-                          _num(mp[1]), parse(Int, mp[2]), parse(Int, mp[3]), reg,
+                          _num(mp[1]), parse(Int, mp[2]), parse(Int, mp[3]), reg, wait,
                           _num(match(r"SP ([\d.]+) s", parts[field("SP ")])[1]), parse(Int, split(parts[field("live ")])[2])))
         elseif (i = findfirst("SOLVE| ", line)) !== nothing
             parts = split(line[last(i)+1:end], " | ")
@@ -261,7 +290,7 @@ function parse_run_log(path::AbstractString)
             wall_part = parts[findfirst(p -> startswith(p, "wall "), parts)]
             t = key -> (m = match(Regex("\\b$key ([\\d.]+)"), wall_part)) === nothing ? missing : _num(m[1])
             push!(solves, (_stamp_seconds(line), String(parts[1]), String(parts[2]), parse(Int, split(it_part)[1]), _max_pct(it_part),
-                           _num(match(r"wall ([\d.]+) s", wall_part)[1]), t("MP"), t("reg"), t("SP"), t("final")))
+                           _num(match(r"wall ([\d.]+) s", wall_part)[1]), t("MP"), t("reg"), t("wait"), t("SP"), t("final")))
         end
     end
     return (iters = iters, solves = solves)

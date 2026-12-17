@@ -146,3 +146,19 @@ function log_memory_status(label::AbstractString; include_workers::Bool = true)
     return (main = main, workers = mems, pids = pids, job = job, worker_rss_total = w_rss_total, worker_rss_max = w_rss_max,
             worker_rss_max_pid = w_rss_pid, worker_live_total = w_live_total, worker_live_max = w_live_max, gc_share = gc_share)
 end
+
+# Logs a solve output's size in memory (laptop log style only)
+function log_result_memory!(label::String, output::Dict)
+    size_mb = round(Base.summarysize(output) / 1024^2; digits = 2)
+    log_detail("Approx memory for $(label): $(size_mb) MiB")
+end
+
+# Drops a Benders output's subproblem results and per-iteration payloads, once everything that needs
+# them has been written
+function release_heavy_payload!(output::Dict)
+    for key in ("SPs", "SPs_eval", "All MP outputs per iteration", "All SP outputs per iteration")
+        delete!(output, key)
+    end
+    GC.gc(false)
+    return nothing
+end

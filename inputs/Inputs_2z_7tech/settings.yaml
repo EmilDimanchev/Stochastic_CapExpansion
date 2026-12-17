@@ -49,6 +49,8 @@ Master problem settings: # read through master_settings(settings), src/settings/
   Regularization strategy: "Level Set" # the only strategy: a level-set solve stabilizes each master iterate
   LB stall limit: 10 # iterations in a row without LB improvement before regularization is turned off for the rest of that solve
   LB stall tolerance: 1.0e-6 # an iteration counts toward the stall limit when LB improves by at most this fraction of |LB|
+  MGA masters: 1 # MGA directions solved at once. 1: on the main process, one after the other. N > 1: N extra processes, each with its own master and cut pool, taking turns on the same subproblem workers (src/model/master/parallel_masters.jl)
+  Threads per MGA master: 1 # solver threads of each of those N processes ("Threads" above is the main process's). The job needs workers + N × this many cores
 
 # Distributed Memory Parallelization
 Parallel flag: true

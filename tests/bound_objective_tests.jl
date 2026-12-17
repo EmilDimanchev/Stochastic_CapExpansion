@@ -3,7 +3,7 @@ using Distributed
 
 """
 Tests that benders_algorithm's LB and UB describe the objective the master actually minimizes
-(objective_risk_weight in src/model/benders/master_planning.jl, bound_risk_weight in algorithm.jl).
+(objective_risk_weight in src/model/master/master_planning.jl, bound_risk_weight in algorithm.jl).
 
 The bug: with "Risk aversion flag" false (the laptop settings.yaml default), set_objective_bendersMP!
 still adds the CVaR terms and minimizes inv + w·E + (1 - w)·CVaR, but the bounds were built from the

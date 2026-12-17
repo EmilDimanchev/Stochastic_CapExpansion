@@ -49,7 +49,8 @@ end
 #-------------------------------------------------------------------------------------------
 
 const MASTER_SETTINGS = "Master problem settings"
-const MASTER_SETTINGS_KEYS = ("Threads", "Regularization flag", "Regularization strategy", "LB stall limit", "LB stall tolerance")
+const MASTER_SETTINGS_KEYS = ("Threads", "Regularization flag", "Regularization strategy", "LB stall limit", "LB stall tolerance",
+                              "MGA masters", "Threads per MGA master")
 const REGULARIZATION_STRATEGIES = ("Level Set",)
 
 # Top-level keys that moved into the block (old name => name in the block)
@@ -63,7 +64,8 @@ const MOVED_TO_MASTER_SETTINGS = Dict(
 # The values the code fell back on before the block existed; only convert_input_folder uses these,
 # to complete the block for an old folder that never set some of the keys.
 const MASTER_SETTINGS_DEFAULTS = Dict{String,Any}("Threads" => 0, "Regularization flag" => true,
-    "Regularization strategy" => "Level Set", "LB stall limit" => 10, "LB stall tolerance" => 1e-6)
+    "Regularization strategy" => "Level Set", "LB stall limit" => 10, "LB stall tolerance" => 1e-6,
+    "MGA masters" => 1, "Threads per MGA master" => 1)
 
 master_settings(settings::AbstractDict) = settings[MASTER_SETTINGS]
 
@@ -78,6 +80,10 @@ function check_master_settings(settings::AbstractDict)
     isempty(missing_keys) && isempty(unknown) || error("\"$MASTER_SETTINGS\": missing $(missing_keys), unknown $(unknown). Valid keys: $(collect(MASTER_SETTINGS_KEYS)).")
     block["Regularization strategy"] == "QTR" && error("\"$MASTER_SETTINGS\" → \"Regularization strategy\": \"QTR\" (quadratic trust region) has been removed; use \"Level Set\".")
     block["Regularization strategy"] in REGULARIZATION_STRATEGIES || error("\"$MASTER_SETTINGS\" → \"Regularization strategy\" must be one of $(REGULARIZATION_STRATEGIES), got $(repr(block["Regularization strategy"])).")
+    for key in ("MGA masters", "Threads per MGA master")
+        block[key] isa Integer && block[key] >= (key == "MGA masters" ? 1 : 0) ||
+            error("\"$MASTER_SETTINGS\" → \"$key\" must be a whole number, got $(repr(block[key])).")
+    end
     return nothing
 end
 

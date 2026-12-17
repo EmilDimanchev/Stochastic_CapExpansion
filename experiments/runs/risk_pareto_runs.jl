@@ -237,7 +237,7 @@ end
 
 
 # Minimal diagnostic run for comparing solver warm-start behavior before/after changes to
-# Method/Crossover settings (see src/model/benders/master_planning.jl,
+# Method/Crossover settings (see src/model/master/master_planning.jl,
 # subproblems_economic_dispatch.jl). Skips the full MGA/budget-tightening wrapper - one
 # fixed objective, one straight-through benders_algorithm call - so it's fast to re-run
 # after each settings change, unlike the full pareto/tighten harness above. Turns on
@@ -316,3 +316,49 @@ function simple_comp(test_index)
     _ = run_base_mga(SPs, new_inputs, settings, results_path, summary_folder; budget_multiplier=1.20, vector_set=nothing, scenario=i)
 
 end
+
+# Anchors, then `vectors` MGA directions with budget tightening and wing caps, on `masters` MGA masters and
+# `workers` subproblem workers (laptop inputs; `gas` and `weather` scenario counts, demand keeps its own).
+# One process per core: masters + workers + the main process. With `masters = 1` the main process solves
+# the masters itself, as before. For timing, start Julia without -p and compare "=== MGA done" lines.
+function parallel_masters_test_laptop(test_index; masters::Int = 2, workers::Int = 5, vectors::Int = 6, gas::Int = 1, weather::Int = 1,
+        settings_overrides::AbstractDict = Dict())
+    inputs_folder = joinpath("inputs", "Inputs_2z_7tech")
+    results_folder = joinpath("outputs", "Test_"*string(test_index))
+    summary_folder = joinpath(results_folder, "Summary")
+    mkpath(summary_folder)
+    settings = load_settings(inputs_folder)
+    settings["Workers"] = workers
+    settings["Scenarios"]["Gas"]["Count"] = gas
+    settings["Scenarios"]["Weather"]["Count"] = weather
+    settings = apply_settings_overrides(settings, merge(Dict{String,Any}(MASTER_SETTINGS => Dict("MGA masters" => masters)), settings_overrides))
+    inputs = load_input_data(inputs_folder, settings)
+    configure_parallel_workers!(settings)
+    SPs = build_all_subproblems(inputs, settings)
+    return run_stochastic_exploration_risk_pareto(SPs, inputs, settings, joinpath(results_folder, "Pareto5"), summary_folder;
+        budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => true),
+        run_settings = Dict("Summary name" => "pareto", "MGA vectors" => vectors))
+end
+
+# How far each MGA solve of one run got along its direction, next to another run of the same directions
+# (`vectors`, as the runs return them). Objective of a solve: direction × capacity, the quantity it
+# minimizes. `change` is relative to the first run, positive when the second run got further.
+function compare_mga_objectives(summary_a::AbstractString, summary_b::AbstractString, vectors, inputs::Dict)
+    a, b = CSV.read(summary_a, DataFrame), CSV.read(summary_b, DataFrame)
+    names_x = capacity_variable_names(inputs)
+    rows = DataFrame(run = String[], objective_a = Float64[], objective_b = Float64[], change = Float64[])
+    for row in eachrow(a)
+        m = match(r"^Random_(\d+)_", row.Index)
+        m === nothing && continue
+        other = b[b.Index .== row.Index, :]
+        isempty(other) && (push!(rows, (row.Index, NaN, NaN, NaN)); continue)
+        d = vectors[parse(Int, m[1])]
+        obj(r) = sum(d[i]*r[n] for (i, n) in enumerate(names_x))
+        oa, ob = obj(row), obj(other[1, :])
+        push!(rows, (row.Index, oa, ob, (oa - ob)/abs(oa)))
+    end
+    return rows
+end
+
+# Unit tests of parallel masters, the cut copies between them and the turns on the workers
+test_parallel_masters_units(test_index = "parallel_masters_units") = include(joinpath(@__DIR__, "..", "..", "tests", "parallel_masters_tests.jl"))

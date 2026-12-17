@@ -18,10 +18,10 @@ or check with a test_index. The code lives in the files below:
 =========================#
 
 # Core helpers and the main pareto/MGA driver
-include("mga/worker_utils.jl")            # memory logging, parallel worker setup
 include("mga/budget_schedules.jl")        # budget floor/tightening schedule, wing caps
 include("mga/run_settings.jl")            # default_*_settings + resolve_settings
 include("mga/risk_pareto.jl")             # run_stochastic_exploration_risk_pareto, run_base_mga
+include("mga/parallel_mga.jl")            # MGA directions on parallel masters ("MGA masters" > 1)
 include("mga/design_evaluation.jl")       # evaluate_subproblems, read_design_csv, evaluate_design_csv, reevaluate_summary_plans
 
 # Experiment runners

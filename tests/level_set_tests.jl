@@ -4,7 +4,7 @@ using Distributed
 """
 Tests for the level-set regularization row (add_level_set_row!, level_set_regularization), the master
 basis bookkeeping kept across a level-set solve (row_basis_statuses, save_/restore_master_basis!) and
-run_planning_model's retry, all in src/model/benders/master_planning.jl.
+run_planning_model's retry, all in src/model/master/master_planning.jl.
 HiGHS only: the Gurobi basis calls themselves are checked on Della (see the plan's verification notes).
 
 Usage, from a REPL that already ran include("experiments/MGA_Tests.jl"):

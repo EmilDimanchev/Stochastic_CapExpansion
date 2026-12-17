@@ -14,8 +14,8 @@ scenario, as before.
 The models live in one place only: on the main process for a serial build, or only on the
 workers for a parallel build (the SubproblemSet then holds just the shape and which worker has what).
 
-A worker set can be solved from any process it's sent to, not only the main one: parallel MGA masters
-(mga_masters.jl) each hold a copy. They share the workers by taking turns: one whole round of
+A worker set can be solved from any process it's sent to, not only the main one: parallel masters
+(parallel_masters.jl) each hold a copy. They share the workers by taking turns: one whole round of
 subproblems (every worker, one capacity point) at a time, see SubproblemTurn.
 
 ==========#

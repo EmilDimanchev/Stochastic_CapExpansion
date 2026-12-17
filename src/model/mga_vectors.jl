@@ -42,3 +42,22 @@ function sort_weights(weights::Vector{Vector{Float64}})
 
     return weights
 end
+
+"""
+    direction_queues(directions, spread, n)
+
+Splits the MGA directions into `n` queues of direction numbers, so that each parallel MGA master gets
+directions that point the same way and its cuts stay useful from one to the next. Similarity is
+measured after multiplying each capacity's weight by `spread`, how much that capacity differs between
+the anchor plans: a large weight on a capacity that hardly moves says little about where the direction
+leads. The directions are ordered by their angle to the first one (as in sort_weights) and cut into
+`n` consecutive runs of nearly equal length.
+"""
+function direction_queues(directions::AbstractVector{<:AbstractVector}, spread::AbstractVector, n::Int)
+    iszero(spread) && (spread = ones(length(spread)))
+    scaled = [d .* spread for d in directions]
+    cosine(d) = iszero(d) ? 0.0 : clamp(dot(d, scaled[1])/(norm(d)*norm(scaled[1])), -1.0, 1.0)
+    order = sortperm(acos.(cosine.(scaled)); alg = MergeSort)
+    cuts = round.(Int, range(0, length(order); length = n + 1))
+    return [order[cuts[m]+1:cuts[m+1]] for m in 1:n]
+end
