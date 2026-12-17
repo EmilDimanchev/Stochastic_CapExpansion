@@ -144,7 +144,7 @@ function read_summary_plans(path::String, inputs::Dict)
     columns = capacity_variable_names(inputs)
     absent = setdiff(vcat("Index", columns), names(df))
     isempty(absent) || error("$path has no column(s) $(absent); is it a Summary of this input folder?")
-    labels = string.(df.Index)
+    labels = String[string(v) for v in df.Index]   # CSV.jl reads short names as inline strings, not String
     allunique(labels) || error("$path has duplicate Index values.")
     X = [max.(Float64[df[i, c] for c in columns], 0.0) for i in 1:nrow(df)]   # solver noise can leave -1e-9
     lineage = filter(c -> startswith(c, "GF_") || c in ("Parents", "Weights"), names(df))
