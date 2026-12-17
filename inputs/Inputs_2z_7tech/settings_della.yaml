@@ -1,6 +1,6 @@
 # Della values for this case, laid over settings.yaml (load_settings(folder; profile = "della")). Every Della run on
 # this case takes its values from here; run scripts in experiments/Della_experiments shouldn't repeat or replace them.
-Workers: 64
+Workers: 32 # -p and --cpus-per-task in pareto.sh
 "Convergence tolerance": 0.001
 "Subproblems per scenario": 5
 "Worker GC threshold MB": 64 # being checked on Della: compare the MEM| lines against a run with null
