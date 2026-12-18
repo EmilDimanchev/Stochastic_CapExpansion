@@ -68,7 +68,7 @@ function run_mga_on_masters!(run::ExplorationRun, vectors, extreme_values, ancho
                              first::Int = 1, total::Int = first + length(vectors) - 1)
     run.Eval_SPs === nothing || error("\"MGA masters\" > 1 doesn't support \"Eval SPs\".")
     iterations, n_before = length(vectors), length(run.run_labels)
-    spread = vec(maximum(anchor_plans; dims = 2) .- minimum(anchor_plans; dims = 2))
+    spread = anchor_spread(anchor_plans)
     queues = direction_queues(vectors, spread, n_masters)
     number(i) = first + i - 1     # the direction number of vectors[i]
     @info("=== MGA: $iterations directions on $n_masters masters, " * join(("M$m: $(join(number.(q), " "))" for (m, q) in enumerate(queues)), "; "))

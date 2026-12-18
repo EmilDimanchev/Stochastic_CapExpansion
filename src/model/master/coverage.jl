@@ -106,7 +106,7 @@ cut_model_budget_values(cuts::CutBank, x::AbstractVector, p::AbstractVector, bud
 # The cut model's per-scenario cost at each column of X (S × m): each block's best cut, at least 0 (the
 # master's alpha >= 0), summed over the scenario's blocks. One matrix product per subproblem group for
 # all the plans at once.
-cut_floors(cuts::CutBank, X::AbstractMatrix) = sum_over_blocks(max.(0.0, group_cut_values(cuts, X)), cuts.n_blocks)
+cut_floors(cuts::CutBank, X::AbstractMatrix) = cut_values(cuts, X; at_least = 0.0)
 
 # ĝ(x) from the cut model's per-scenario costs `floors` at x (a column of cut_floors)
 function floor_budget_values(floors::AbstractVector, x::AbstractVector, p::AbstractVector, budgets::AbstractDict,
@@ -114,7 +114,7 @@ function floor_budget_values(floors::AbstractVector, x::AbstractVector, p::Abstr
     scale, Ψ = settings["Scaling factor cost"], settings["Value-at-Risk percent"]
     pn = p ./ sum(p)
     ev = dot(pn, floors)
-    cvar = dot(cvar_tail_weights(floors, pn, Ψ), floors) / Ψ
+    cvar = only(cvar_columns(reshape(floors, :, 1), pn, Ψ))
     inv, _ = investment_cost(x, inputs)
     return budget_values(budgets, inv / scale, ev / scale, cvar / scale)
 end
@@ -205,13 +205,12 @@ end
 # Adds cuts keep[g] of each group g (every cut when keep is nothing): for group g (alpha[g],
 # column-major over (s,f,k,b)) and its cut a + Gᵀx,
 #     alpha[g] − (G/scale)ᵀ[x; x_line] >= a/scale
-# the same row add_optimality_cuts! writes. One MOI call per group, without row names: at 16 zones a
-# million named JuMP rows would take far longer than the LPs (see add_cut_rows!).
+# the same row add_optimality_cuts! writes. One add_cut_rows! call per group, without row names: nothing
+# tracks these rows by name, and at 16 zones naming them would take longer than the LPs.
 function add_coverage_cuts!(MP::Model, cuts::CutBank, settings::Dict, keep = nothing)
     scale = settings["Scaling factor cost"]
-    x_index = index.(vcat(vec(MP[:x]), vec(MP[:x_line])))
+    x_index = index.(capacity_variables(MP))
     alpha_index = index.(vec(MP[:alpha]))
-    solver = backend(MP)
     for g in eachindex(cuts.a)
         cols = keep === nothing ? eachindex(cuts.a[g]) : keep[g]
         isempty(cols) && continue
@@ -219,25 +218,23 @@ function add_coverage_cuts!(MP::Model, cuts::CutBank, settings::Dict, keep = not
         functions = [MOI.ScalarAffineFunction(
                          push!([MOI.ScalarAffineTerm(-G[i, j] / scale, x_index[i]) for i in axes(G, 1) if G[i, j] != 0],
                                MOI.ScalarAffineTerm(1.0, alpha_index[g])), 0.0) for j in cols]
-        MOI.add_constraints(solver, functions, MOI.GreaterThan.(cuts.a[g][cols] ./ scale))
+        add_cut_rows!(MP, functions, cuts.a[g][cols] ./ scale, nothing)
     end
-    MP.is_model_dirty = true
     return MP
 end
 
 # Solver settings for the support LPs. The master's own tolerances (1e-3, master_highs_optimizer and
 # master_gurobi_attributes) are loose for a bound: an optimality tolerance of 1e-3 can stop short of
 # the maximum, which would make h_U too small. HiGHS: dual simplex at default tolerances (1e-7), which
-# warm-starts from the previous basis when only the objective changes. Gurobi: the master's attributes
-# (threads, concurrent method, warm start) with tolerances of 1e-6. With `threads` (one LP per worker:
-# 1), Gurobi gets that many threads and picks its own method: the concurrent method needs a thread per
-# algorithm, and after a new objective or new cuts its automatic choice warm-starts simplex.
+# warm-starts from the previous basis when only the objective changes. Gurobi: the master's attributes,
+# which build_planning_model already set (threads, concurrent method, warm start), with tolerances of
+# 1e-6. With `threads` (one LP per worker: 1), Gurobi gets that many threads and picks its own method:
+# the concurrent method needs a thread per algorithm, and after a new objective or new cuts its
+# automatic choice warm-starts simplex.
 function coverage_optimizer!(MP::Model, settings::Dict; threads = nothing)
     if settings["Solver"] == "HiGHS"
-        set_optimizer(MP, optimizer_with_attributes(HiGHS.Optimizer, "solver" => "simplex"))
+        set_optimizer(MP, optimizer_with_attributes(HiGHS.Optimizer, "solver" => "simplex"))   # replaces the master's HiGHS settings
     elseif settings["Solver"] == "Gurobi"
-        set_optimizer(MP, gurobi_optimizer)
-        set_gurobi_attributes!(MP, master_gurobi_attributes(settings))
         set_gurobi_attributes!(MP, ["FeasibilityTol" => 1e-6, "OptimalityTol" => 1e-6])
         threads === nothing || set_gurobi_attributes!(MP, ["Threads" => threads, "Method" => -1])
     else
@@ -246,9 +243,6 @@ function coverage_optimizer!(MP::Model, settings::Dict; threads = nothing)
     set_silent(MP)
     return MP
 end
-
-# The master's capacity variables in [x; x_line] order (the order of every plan and direction)
-capacity_variables(MP::Model) = vcat(vec(MP[:x]), vec(MP[:x_line]))
 
 # h_L(n) = max n·x over the verified plans (columns of Xv)
 support_inner(Xv::AbstractMatrix, n::AbstractVector) = maximum(Xv' * n)
@@ -289,29 +283,19 @@ function add_cuts!(lp::CoverageLP, picks::AbstractVector)
     return added
 end
 
-# Each group's best cut at capacities x: its index and value (in $), or (0, -Inf) for a group without cuts
-function best_cuts(cuts::CutBank, x::AbstractVector)
-    best = Vector{Tuple{Int, Float64}}(undef, length(cuts.a))
-    for g in eachindex(cuts.a)
-        if isempty(cuts.a[g])
-            best[g] = (0, -Inf)
-        else
-            v, j = findmax(cuts.a[g] .+ cuts.G[g]' * x)
-            best[g] = (j, v)
-        end
-    end
-    return best
-end
-
 # The cuts violated at the LP's solution: per group, its best cut at x when that cut is above alpha[g]
 # by more than tol·max(1, |value|) (scaled units, like separate!'s test) and not in the LP already. A cut
 # already in the LP can look violated by the solver's own feasibility tolerance; it is never added twice.
+# Each group's best value comes from group_cut_values (−Inf without cuts, never violated); which cut it
+# is, from active_cut_indices, only for the groups found violated.
 function violated_cuts(lp::CoverageLP, x::AbstractVector, alpha::AbstractVector)
+    X = reshape(x, :, 1)
+    values = vec(group_cut_values(lp.cuts, X)) ./ lp.scale
     picks = [Int[] for _ in lp.cuts.a]
-    for (g, (j, v)) in enumerate(best_cuts(lp.cuts, x))
-        j == 0 && continue
-        value = v / lp.scale
-        value - alpha[g] > lp.tol * max(1.0, abs(value)) && !lp.in_model[g][j] && push!(picks[g], j)
+    for g in eachindex(values)
+        values[g] - alpha[g] > lp.tol * max(1.0, abs(values[g])) || continue
+        j = only(active_cut_indices(lp.cuts.a[g], lp.cuts.G[g], X))
+        lp.in_model[g][j] || push!(picks[g], j)
     end
     return picks
 end
@@ -323,7 +307,7 @@ end
 # max_rounds with cuts still violated, so the bound may be loose there.
 function support_outer!(lp::CoverageLP, n::AbstractVector; seed = nothing)
     t = 0.0
-    added = seed === nothing ? 0 : add_cuts!(lp, [j == 0 ? Int[] : [j] for (j, _) in best_cuts(lp.cuts, seed)])
+    added = seed === nothing ? 0 : add_cuts!(lp, pruned_cut_indices(lp.cuts, reshape(seed, :, 1)))    # each group's best cut at the seed
     @objective(lp.MP, Max, sum(n[i] * lp.x[i] for i in eachindex(n) if n[i] != 0; init = AffExpr(0.0)))
     rounds, capped = 0, false
     local h, xv
@@ -379,39 +363,31 @@ function outer_supports(D::AbstractMatrix, seeds::AbstractMatrix, cuts::CutBank,
         return [support_outer!(lp, D[:, k]; seed = seeds[:, k]) for k in 1:K], t_setup
     end
     results = Vector{Any}(undef, K)
-    shared = nothing
-    t_setup = 0.0
-    try
-        t_setup = @elapsed begin
-            shared = SharedCutBank(cuts, pids)
-            sent = inputs_on_workers ? nothing : inputs
+    t_start, t_setup = time(), 0.0
+    with_shared_cut_bank(cuts, pids) do shared
+        try
+            on_each_process(_set_coverage_lp!, pids, shared, budgets, settings, inputs_on_workers ? nothing : inputs, tol, max_rounds)
+            t_setup = time() - t_start    # the shared copy and every worker's LP
+            # A local queue of direction numbers: each worker's task takes the next one when its LP is free
+            queue = Channel{Int}(K)
+            foreach(k -> put!(queue, k), 1:K)
+            close(queue)
             @sync for pid in pids
-                @async remotecall_wait(_set_coverage_lp!, pid, shared, budgets, settings, sent, tol, max_rounds)
+                @async for k in queue
+                    results[k] = remotecall_fetch(_support_on_worker, pid, D[:, k], seeds[:, k])
+                end
             end
+        finally
+            on_each_process(_clear_coverage_lp!, pids)
         end
-        # A local queue of direction numbers: each worker's task takes the next one when its LP is free
-        queue = Channel{Int}(K)
-        foreach(k -> put!(queue, k), 1:K)
-        close(queue)
-        @sync for pid in pids
-            @async for k in queue
-                results[k] = remotecall_fetch(_support_on_worker, pid, D[:, k], seeds[:, k])
-            end
-        end
-    finally
-        @sync for pid in pids
-            @async remotecall_wait(_clear_coverage_lp!, pid)
-        end
-        shared === nothing || release!(shared)
-        release_freed_memory!()    # every worker drops its LP and its mapping of the shared bank
     end
     return results, t_setup
 end
 
 #---- Directions -------------------------------------------------------------------------------
 
-# σ_r: how much capacity r differs across the anchor plans (columns of X_anchor), as in
-# run_mga_on_masters!'s spread for direction_queues
+# σ_r: how much capacity r differs across the anchor plans (columns of X_anchor). Also the spread
+# run_mga_on_masters! groups its directions by (direction_queues).
 anchor_spread(X_anchor::AbstractMatrix) = vec(maximum(X_anchor; dims = 2) .- minimum(X_anchor; dims = 2))
 
 # N directions in x, one per column: n = ν./σ for ν a unit vector over the m capacities with σ > 0 (zero

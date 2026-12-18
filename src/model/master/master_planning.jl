@@ -148,6 +148,9 @@ end
 # SP_obj and coeffs are S × F × K × B, cap_dual R × S × F × K × B, line_dual L × S × F × K × B, all
 # unscaled (the "Block ..." terms of run_all_subproblems). A block that didn't solve has coeff 0, so
 # its row carries no information. CVaR needs no rows of its own: cvar_tail ties u to the alphas.
+# The master's capacity variables in [x; x_line] order: the order of every plan, cut slope and direction
+capacity_variables(MP::Model) = vcat(vec(collect(MP[:x])), vec(collect(MP[:x_line])))
+
 function add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_line, coeffs, inputs, settings, iteration, case)
     scaling_factor_cost = settings["Scaling factor cost"]
     S, F, K, B = size(MP[:alpha])
@@ -157,7 +160,7 @@ function add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_li
 
     # The row of subproblem (s,f,k,b), with slopes g (capacity and line duals) taken at x̂ = (x_prev, x_prev_line):
     #   coeff·alpha - g'x >= SP_obj - g'x̂
-    x_vars, alpha_vars = index.(vcat(vec(MP[:x]), vec(MP[:x_line]))), index.(MP[:alpha])
+    x_vars, alpha_vars = index.(capacity_variables(MP)), index.(MP[:alpha])
     x_hat = vcat(x_prev, x_prev_line)
     functions, rhs, names = MOI.ScalarAffineFunction{Float64}[], Float64[], String[]
     for I in CartesianIndices(MP[:alpha])

@@ -612,7 +612,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     vector_set = run_settings["Vector set"]
     guided = settings["Coverage settings"]["Guided directions"]
     guided && vector_set !== nothing && error("\"Guided directions\" picks its own directions; it can't be combined with a \"Vector set\".")
-    vectors = vector_set !== nothing || guided ? vector_set : generate_weights(iterations, length(MP[:x])+length(MP[:x_line]), run_settings["Vector type"], settings)
+    vectors = vector_set !== nothing || guided ? vector_set : generate_weights(iterations, length(capacity_variables(MP)), run_settings["Vector type"], settings)
     n_anchor_solves, t_mga = run.n_solves, time()
     if guided
         vectors = run_guided_mga!(run, extreme_values, anchor_plans, iterations, n_masters)
@@ -696,7 +696,7 @@ function run_base_mga(SPs, new_inputs::Dict, settings::Dict, results_path::Strin
         budget = (lc_value) * (budget_multiplier)
     end
     
-    vectors = vector_set !== nothing ? vector_set : generate_weights(iterations, length(MP[:x])+length(MP[:x_line]), settings["Run settings"]["Vector type"], settings)
+    vectors = vector_set !== nothing ? vector_set : generate_weights(iterations, length(capacity_variables(MP)), settings["Run settings"]["Vector type"], settings)
     @info("Using budget of $budget for Base MGA test")
     percent_over_lc = round((budget - lc_value)/lc_value * 100, digits=2)
     @info("This budget is $percent_over_lc% over the cost optimal solution")
