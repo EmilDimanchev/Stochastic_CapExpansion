@@ -24,7 +24,9 @@ resolved_sampling(settings, overrides = Dict()) =
         @test sampling["Method"] == "GridFill"
         # Everything but the method is the profile's value, or the base value where the profile has none
         for key in setdiff(keys(base), ("Method", "GridFill"))
-            @test sampling[key] == get(profile, key, base[key])
+            # A nested block takes the profile's keys and keeps the rest of settings.yaml's
+            expected = base[key] isa AbstractDict ? merge_settings_profile(base[key], get(profile, key, Dict())) : get(profile, key, base[key])
+            @test sampling[key] == expected
         end
     end
 

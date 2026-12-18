@@ -9,6 +9,8 @@ Workers: 64
   "Cap levels": [1, 3]
 "Sampling settings":
   Samples: 1000 # the dashboard's estimates barely improve beyond this (tested up to 2,000 on the Dec 10, 2026 run)
+  "Board calibration":
+    Blends: 500 # board-style calibration blends for the planner board (~8 batches of 64 solves)
 "Cut settings":
   "Cuts retained per subproblem": 333
 "Cut export settings":

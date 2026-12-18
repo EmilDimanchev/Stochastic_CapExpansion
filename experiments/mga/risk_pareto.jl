@@ -317,6 +317,38 @@ function run_gridfill_stage!(run::ExplorationRun, gridfill_picks, cut_store)
     append!(run.run_labels, gf_labels)
 end
 
+# Stage 4b. Board calibration blends (src/model/sampling/board_calibration.jl): blends of every plan in the
+# outcome file so far, picked as the planner board picks them, solved and appended as BoardCal_k rows
+# (Source = "BoardCal"). The Summary is rewritten after every batch. Off unless "Board calibration" →
+# "Blends" > 0; needs the outcome file, which holds the plans' outcomes the designs limit.
+function run_board_calibration_stage!(run::ExplorationRun)
+    sampling_settings = run.settings["Sampling settings"]
+    cfg = board_calibration_settings(sampling_settings)
+    cfg === nothing && return nothing
+    if run.outcomes === nothing
+        @warn("Board calibration needs \"Export outcomes\" on (its designs limit the plans' outcomes); skipping it.")
+        return nothing
+    end
+    @info("=== Board calibration: $(cfg.blends) blends")
+    flush_outcomes!(run.outcomes)
+    log_memory_status("before board calibration ($(length(run.run_labels)) plans)")
+    n_before = length(run.results_cap)
+    checkpoint(c, s, e, l) = begin
+        flush_outcomes!(run.outcomes)
+        write_exploration_results!(vcat(run.results_cap[1:n_before], c), vcat(run.results_syscost[1:n_before], s), vcat(run.results_emissions[1:n_before], e),
+                                   run.summary_folder, vcat(run.run_labels, l), run.summary_name; mapping = run.mapping)
+    end
+    @time rows_cap, rows_syscost, rows_emissions, labels = run_board_calibration!(outcome_part_paths(run.outcomes), run.SPs, run.inputs, run.settings, cfg,
+                                                                                  sampling_settings["Batch size"]; outcomes = run.outcomes, checkpoint = checkpoint,
+                                                                                  design_path = joinpath(run.summary_folder, "boardcal_designs_$(run.summary_name).csv"))
+    append!(run.results_cap, rows_cap)
+    append!(run.results_syscost, rows_syscost)
+    append!(run.results_emissions, rows_emissions)
+    append!(run.run_labels, labels)
+    log_memory_status("after board calibration")
+    return nothing
+end
+
 # Stage 5. Writes the run's cut archive (src/results/Export_cuts.jl). Runs last, and guarded, so a
 # failed export can't affect anything the run has already written.
 function export_run_cuts(run::ExplorationRun, gridfill_picks, cut_store)
@@ -340,7 +372,8 @@ catch e
 end
 
 # The full exploration: anchors (stage 1), then with "Capacity exploration" on, the MGA budget
-# (2), the MGA vectors with their budget levels and wing caps (3), GridFill (4), the Summary and
+# (2), the MGA vectors with their budget levels and wing caps (3), GridFill (4), board calibration
+# blends (4b), the Summary and
 # outcome file, and the cut export (5). Returns the MGA vectors, or nothing without exploration.
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
 function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict,
@@ -381,6 +414,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     end
     sampling_method = sampling_settings["Method"]
     sampling_method in SAMPLING_METHODS || error("Unknown sampling \"Method\" $(sampling_method); use one of $(SAMPLING_METHODS).")
+    board_cal = board_calibration_settings(sampling_settings)   # a bad value stops the run now, not after exploration
 
     summary_name = run_settings["Summary name"]
     iterations = run_settings["MGA vectors"]
@@ -393,6 +427,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
               (tighten_budget ? ", tightening step $(budget_settings["Tighten step size"])" : "") *
               (do_cap_wings ? ", caps at levels $(cap_settings["Cap levels"]) ($(cap_settings["Number of caps"]) per wing)" : "") : ", no MGA") *
           " | sampling $sampling_method" * (sampling_method == "None" ? "" : " ≤ $(sampling_settings["Samples"])") *
+          (board_cal === nothing ? "" : " | board calibration $(board_cal.blends)") *
           " | export cuts $(export_cuts ? "on" : "off")" * (mapping ? " | mapping on" : ""))
 
     MP = build_planning_model(inputs, settings; risk_aversion_weight = settings["Risk aversion weight"])
@@ -434,6 +469,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     gridfill_picks = GridFillPick[]
     cut_store = Ref{Union{CutTable,Nothing}}(nothing)   # GridFill's cut table, for the cut export
     sampling_method == "GridFill" && run_gridfill_stage!(run, gridfill_picks, cut_store)
+    run_board_calibration_stage!(run)
 
     @info("=== Final summary write ($(length(run.run_labels)) runs)")
     log_memory_status("before final summary write ($(length(run.run_labels)) runs)")

@@ -27,6 +27,7 @@ module Stochastic_CapExpansion
         "model/sampling/gridfill_bounds.jl",
         "model/sampling/gridfill_evaluate.jl",
         "model/sampling/gridfill_sampler.jl",
+        "model/sampling/board_calibration.jl",
         "results/Export_cuts.jl",
         "results/Memory_log.jl",
         "results/Run_log.jl",

@@ -119,6 +119,17 @@ Sampling settings: # portfolios evaluated after exploration, labelled by subprob
     Aim margin: 0.2 # aims are drawn from 0.1 to (1 - this) of the cell's width on each axis, away from the top and right edges
     Frontier depth: 1.0 # after the run, unreached cells less than this many cells from the hull's lower edge are labelled frontier and left out of adjusted coverage
     Boundary margin: 0.0 # drop target cells less than this many cells from the hull's lower edge before sampling (0 = off)
+  Board calibration: # src/model/sampling/board_calibration.jl. After GridFill: blends of the evaluated plans picked as the planner board picks them
+    # (an LP over blend weights: least cost under 1-3 random limits on the blend's estimated outcomes), each solved exactly and written as
+    # BoardCal_<k> rows (Source = "BoardCal", Parents/Weights) and outcome entries, with their designs in Summary/boardcal_designs_<Summary name>.csv.
+    # Needs "Export outcomes" on. The board refits its blend corrections on these.
+    Blends: 0 # distinct blends of two or more plans to solve (0 = off)
+    Max tries per blend: 6 # stop after this many random designs per blend asked for (infeasible, single-plan and repeated designs are dropped)
+    Objectives: {Expected cost: 0.25, Cost score: 0.30, Bad-year cost: 0.10, Regret: 0.15, Emissions: 0.20} # relative weights of the design objectives
+    Risk weights: [0.1, 0.3, 0.5, 0.7, 0.9] # of the Cost score objective, drawn uniformly
+    Cost tolerance: [1, 5] # percent above the best plan's cost score; a whole number drawn uniformly from this range
+    Limits per design: [1, 3] # drawn uniformly
+    Limit groups: {System: 0.25, Zonal: 0.25, Generation: 0.15, Generation by zone: 0.10, Wind and hydro by zone: 0.10, Capacity: 0.15} # relative weights
 
 Cut settings: # cut pool, see src/model/benders/cut_pool.jl
   Cuts retained per subproblem: 1600 # memory cap on live + archived cuts, × the number of subproblems (S·F·K·B; each iteration adds one cut per subproblem, so this is roughly iterations of history), applied at each new risk weight / MGA vector.

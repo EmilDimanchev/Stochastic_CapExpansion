@@ -10,6 +10,8 @@ Workers: 32 # -p and --cpus-per-task in pareto.sh
   "Cap levels": [1, 3]
 "Sampling settings":
   Samples: 1000
+  "Board calibration":
+    Blends: 200
 "Cut settings":
   "Cuts retained per subproblem": 3000
 "Cut export settings":
