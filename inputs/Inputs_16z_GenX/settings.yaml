@@ -149,9 +149,8 @@ Coverage settings: # certified coverage of the near-optimal set after exploratio
   Ranges: true # also the inner and outer range of every capacity and every technology total, two outer LPs each
   Budget tolerance: null # ε: measure the near-optimal set at budget δ + ε·max(1, |δ|), on both sides. null: the tolerance the MGA solves accept their plans at (the larger of Budget convergence tolerance and Convergence tolerance), so every accepted MGA plan is in the inner set. 0: P(δ) itself, without the MGA plans over δ by their Benders gap
   Cut subset: "all" # "all": every cut of the run. "active": only cuts that are some subproblem's best at a solved plan (smaller LP, looser outer set, still valid)
-  Lazy cuts: true # true: each outer LP starts from a few cuts and adds violated ones from the bank (separation). false: one LP with every cut, on the main process (a reference; too large at 16 zones)
-  Separation tolerance: 1.0e-6 # lazy cuts: a cut is added when it is above the LP's subproblem cost by more than this, relative to max(1, |cut value|), in master units
-  Max separation rounds: 100 # lazy cuts: most separation re-solves per direction. Stopping early leaves a valid but looser outer bound (logged)
+  Separation tolerance: 1.0e-6 # outer LPs (each starts from a few cuts and adds violated ones from the bank): a cut is added when it is above the LP's subproblem cost by more than this, relative to max(1, |cut value|), in master units
+  Max separation rounds: 100 # outer LPs: most separation re-solves per direction. Stopping early leaves a valid but looser outer bound (logged)
   Bootstrap samples: 1000 # resamples of the directions for the standard error of WC
   Guided directions: false # true: MGA directions are chosen in rounds, the test directions with the largest gap between the verified plans and the cut model, instead of random ones ("Vector type"). "MGA vectors" stays the most to solve
   Directions per round: 4 # guided: MGA directions solved between coverage measurements (with several "MGA masters", at least their number keeps them all busy)

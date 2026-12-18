@@ -41,7 +41,7 @@ cov_toy_settings(B; scale = 10.0) = Dict{String,Any}("Solver" => "HiGHS", "Risk 
     "Scaling factor cost" => scale, "Value-at-Risk percent" => 0.2, "Subproblems per scenario" => B, "Seed" => 3)
 
 const COV_CFG = Dict{String,Any}("Budget tolerance" => 1e-9, "Cut subset" => "all", "Directions" => 20, "Ranges" => true, "Bootstrap samples" => 200,
-                                "Lazy cuts" => true, "Separation tolerance" => 1e-6, "Max separation rounds" => 100)
+                                "Separation tolerance" => 1e-6, "Max separation rounds" => 100)
 
 # Every piece of the toy cost as a cut: U = P
 cov_all_pieces(tc::ToyCost, B) = CutBank([tc.a[g, :] for g in axes(tc.a, 1)], [Matrix(tc.c[g, :, :]') for g in axes(tc.a, 1)], B)
@@ -52,6 +52,17 @@ function cov_tangent_cuts(tc::ToyCost, p, B, Xs)
     foreach(x -> add_final_solve!(cb, toy_block_solve("t", x, tc, p, B)), eachcol(Xs))
     return cb
 end
+
+# The outer LP with every cut of the bank in it from the start: the reference for lazy separation (only
+# for toys: at 16 zones it would be far too large)
+function cov_full_lp(inputs, settings, cuts, budgets)
+    lp = CoverageLP(inputs, settings, cuts, budgets)
+    add_cuts!(lp, [collect(eachindex(a)) for a in cuts.a])
+    return lp
+end
+
+# coverage_report's `outer` from one LP on this process
+cov_outer(lp) = (D, seeds) -> ([support_outer!(lp, n) for n in eachcol(D)], 0.0)
 
 cov_solve(name, x, tc, p, B, inputs) = toy_block_solve(name, x, tc, p, B; inv_cost = investment_cost(x, inputs)[1])
 
@@ -121,7 +132,7 @@ end
         loose = Dict{String,Any}("Transformed" => merge(t.budgets["Transformed"], Dict("budget" => 1e6)), "CVaR" => 1e6, "System_Expected" => 1e6)
         partial = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 3))
         for x0 in eachcol(20 .* rand(t.rng, t.d, 5)), cuts in (partial, pieces)
-            MP = outer_model(t.inputs, t.settings, cuts, loose)
+            MP = cov_full_lp(t.inputs, t.settings, cuts, loose).MP
             fix.(capacity_variables(MP), x0; force = true)
             direct = cut_model_budget_values(cuts, x0, t.p, loose, t.inputs, t.settings)
             for (budget_type, entry) in loose
@@ -140,7 +151,7 @@ end
 
     @testset "Sandwich: h_L <= h_P <= h_U, and h_U = h_P with every piece" begin
         partial = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 6))
-        MP_exact, MP_partial = outer_model(t.inputs, t.settings, pieces, t.budgets), outer_model(t.inputs, t.settings, partial, t.budgets)
+        MP_exact, MP_partial = cov_full_lp(t.inputs, t.settings, pieces, t.budgets), cov_full_lp(t.inputs, t.settings, partial, t.budgets)
         for _ in 1:20
             n = randn(t.rng, t.d)
             hP = cov_exact_support(t.tc, t.inputs, t.settings, t.budgets, n)
@@ -150,7 +161,7 @@ end
         end
         # Every verified plan is in U: ĝ <= δ, and the LP is feasible with x fixed there
         @test all(max_budget_excess(cut_model_budget_values(partial, x, t.p, t.budgets, t.inputs, t.settings)) <= 0 for x in eachcol(V.X))
-        MP = outer_model(t.inputs, t.settings, partial, t.budgets)
+        MP = cov_full_lp(t.inputs, t.settings, partial, t.budgets).MP
         fix.(capacity_variables(MP), V.X[:, 1]; force = true)
         optimize!(MP)
         @test termination_status(MP) == MOI.OPTIMAL
@@ -162,8 +173,8 @@ end
         more = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 3))
         AB = CutBank([vcat(A.a[g], more.a[g]) for g in eachindex(A.a)], [hcat(A.G[g], more.G[g]) for g in eachindex(A.a)], t.B)
         subset = subset_cuts(pieces, [sort(randperm(t.rng, length(a))[1:2]) for a in pieces.a])
-        MP_A, MP_AB = outer_model(t.inputs, t.settings, A, t.budgets), outer_model(t.inputs, t.settings, AB, t.budgets)
-        MP_all, MP_sub = outer_model(t.inputs, t.settings, pieces, t.budgets), outer_model(t.inputs, t.settings, subset, t.budgets)
+        MP_A, MP_AB = cov_full_lp(t.inputs, t.settings, A, t.budgets), cov_full_lp(t.inputs, t.settings, AB, t.budgets)
+        MP_all, MP_sub = cov_full_lp(t.inputs, t.settings, pieces, t.budgets), cov_full_lp(t.inputs, t.settings, subset, t.budgets)
         for _ in 1:15
             n = randn(t.rng, t.d)
             @test support_outer!(MP_AB, n).h <= support_outer!(MP_A, n).h + 1e-7
@@ -180,7 +191,7 @@ end
         @test t.budgets["Transformed"]["budget"] == δ                      # the spec it came from is unchanged
         Vr = verified_plans(solves, relaxed, t.inputs, t.settings)
         @test size(Vr.X, 2) > size(V.X, 2)
-        MP = outer_model(t.inputs, t.settings, cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 4)), relaxed)
+        MP = cov_full_lp(t.inputs, t.settings, cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 4)), relaxed)
         @test all(support_inner(Vr.X, n) <= support_outer!(MP, n).h + 1e-7 for n in eachcol(randn(t.rng, t.d, 15)))
     end
 
@@ -197,7 +208,7 @@ end
     end
 
     @testset "An MGA solve closes the gap along its direction" begin
-        MP = outer_model(t.inputs, t.settings, pieces, t.budgets)
+        MP = cov_full_lp(t.inputs, t.settings, pieces, t.budgets)
         for _ in 1:5
             n = randn(t.rng, t.d)
             top = support_outer!(MP, n)
@@ -220,8 +231,8 @@ end
         plans = [cov_solve("p$i", x, tc, p, 1, inputs) for (i, x) in enumerate(([4.5, 0.0, 1.0], [6.0, 0.0, 0.0], [5.0, 0.0, 3.0]))]
         Vc = verified_plans(plans, budgets, inputs, settings)
         @test length(Vc.names) == 3
-        MP = outer_model(inputs, settings, cov_all_pieces(tc, 1), budgets)
-        report = coverage_report(MP, Vc.X, [1.0, 0.0, 1.0]; names = capacity_variable_names(inputs), fixed = [false, true, false],
+        MP = cov_full_lp(inputs, settings, cov_all_pieces(tc, 1), budgets)
+        report = coverage_report(cov_outer(MP), Vc.X, [1.0, 0.0, 1.0]; names = capacity_variable_names(inputs), fixed = [false, true, false],
                                  n_directions = 5, bootstrap = 50)
         label(name) = only(report.ranges[report.ranges.Name .== name, :Label])
         @test label("r1") == "must-have"
@@ -243,9 +254,9 @@ end
     end
 
     @testset "The report on the toy" begin
-        MP = outer_model(t.inputs, t.settings, cov_tangent_cuts(t.tc, t.p, t.B, V.X), t.budgets)
+        MP = cov_full_lp(t.inputs, t.settings, cov_tangent_cuts(t.tc, t.p, t.B, V.X), t.budgets)
         σ = anchor_spread(V.X)
-        report = coverage_report(MP, V.X, σ; names = capacity_variable_names(t.inputs), n_directions = 30, bootstrap = 200)
+        report = coverage_report(cov_outer(MP), V.X, σ; names = capacity_variable_names(t.inputs), n_directions = 30, bootstrap = 200)
         @test 0 < report.wc <= 1
         @test report.wc_se > 0
         @test all(report.directions.h_inner .<= report.directions.h_outer .+ 1e-7)
@@ -259,7 +270,7 @@ end
     @testset "Lazy cuts give the support values of the LP with every cut" begin
         # Tangent cuts from many solves, so most of the bank is never needed and separation has work to do
         many = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 60))
-        MP_all = outer_model(t.inputs, t.settings, many, t.budgets)
+        MP_all = cov_full_lp(t.inputs, t.settings, many, t.budgets)
         lp = CoverageLP(t.inputs, t.settings, many, t.budgets)
         D = randn(t.rng, t.d, 12)
         seeds = V.X[:, [argmax(V.X' * n) for n in eachcol(D)]]
@@ -276,13 +287,12 @@ end
         rc = support_outer!(CoverageLP(t.inputs, t.settings, many, t.budgets; max_rounds = 0), D[:, 1])
         @test rc.capped
         @test rc.h >= full[1] - 1e-7
-        # The batch entry point, lazy or with every cut, and the report built on it
+        # The batch entry point, and the report built on it
         batch, _ = outer_supports(D, seeds, many, t.budgets, t.inputs, t.settings)
-        reference, _ = outer_supports(D, seeds, many, t.budgets, t.inputs, t.settings; lazy = false)
-        @test [r.h for r in batch] ≈ [r.h for r in reference] atol = 1e-6
+        @test [r.h for r in batch] ≈ full atol = 1e-6
         σ = anchor_spread(V.X)
         names = capacity_variable_names(t.inputs)
-        by_model = coverage_report(MP_all, V.X, σ; names = names, n_directions = 10, bootstrap = 50, rng = Xoshiro(5))
+        by_model = coverage_report(cov_outer(MP_all), V.X, σ; names = names, n_directions = 10, bootstrap = 50, rng = Xoshiro(5))
         by_lazy = coverage_report((D, S) -> outer_supports(D, S, many, t.budgets, t.inputs, t.settings), V.X, σ;
                                   names = names, n_directions = 10, bootstrap = 50, rng = Xoshiro(5))
         @test by_lazy.wc ≈ by_model.wc atol = 1e-6

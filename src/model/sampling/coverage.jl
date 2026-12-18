@@ -17,8 +17,8 @@ and compares them along directions n with support functions
                                                   cuts, and no subproblem solves)
 so that h_L <= h_P <= h_U. The width along n is w(n) = h(n) + h(-n).
 
-How the outer LPs are solved ("Lazy cuts", CoverageLP). At 16 zones the bank holds 1-4.5M cuts of 374
-coefficients, far more rows than any support LP needs. With lazy cuts each LP starts from the cuts that
+How the outer LPs are solved (CoverageLP). At 16 zones the bank holds 1-4.5M cuts of 374
+coefficients, far too many rows for one LP that holds them all. Each LP starts from the cuts that
 are best at the verified plan furthest along n, then adds violated cuts from the bank, one per
 subproblem per round, the way the master's separate! restores archived cuts. Any subset of the cuts
 gives an LP over a superset of U, so a support value found with fewer cuts, even when separation stops
@@ -184,18 +184,15 @@ floor_validity_excess(floors::AbstractMatrix, ok_solves::AbstractVector) =
 # Built from scratch with build_planning_model and add_risk_terms!, so X and the CVaR rows are exactly
 # the master's, and nothing else a running master carries is in it: no level-set row, no wing caps
 # (unless they are in `budgets`), no objective-bound rows. Every row is valid for P, so U ⊇ P.
-outer_model(inputs::Dict, settings::Dict, cuts::CutBank, budgets::AbstractDict) =
-    add_coverage_cuts!(outer_base_model(inputs, settings, cuts, budgets), cuts, settings)
-
-# outer_model without any cut: the rows every support LP has (X, CVaR, budgets). `cuts` only checks that
-# the bank fits this master. threads: Gurobi threads (nothing: the master's).
+# Before any cut is added: CoverageLP adds them as they are needed. `cuts` only checks that the bank
+# fits this master. threads: Gurobi threads (nothing: the master's).
 function outer_base_model(inputs::Dict, settings::Dict, cuts::CutBank, budgets::AbstractDict; threads = nothing)
     # The risk flag makes build_planning_model add the CVaR rows; the budget rows need cvar_term
     MP = build_planning_model(inputs, merge(settings, Dict("Risk aversion flag" => true)))
     length(cuts.a) == length(MP[:alpha]) ||
-        error("outer_model: the cuts have $(length(cuts.a)) subproblem groups, the master $(length(MP[:alpha])) (scenarios × blocks). They come from another model or scenario set.")
+        error("outer_base_model: the cuts have $(length(cuts.a)) subproblem groups, the master $(length(MP[:alpha])) (scenarios × blocks). They come from another model or scenario set.")
     cut_dimension(cuts) == length(MP[:x]) + length(MP[:x_line]) ||
-        error("outer_model: the cuts are in $(cut_dimension(cuts)) capacities, the master has $(length(MP[:x]) + length(MP[:x_line])).")
+        error("outer_base_model: the cuts are in $(cut_dimension(cuts)) capacities, the master has $(length(MP[:x]) + length(MP[:x_line])).")
     coverage_optimizer!(MP, settings; threads = threads)
     for (budget_type, entry) in budgets
         rhs, params = budget_rhs_params(budget_type, entry)
@@ -252,18 +249,6 @@ end
 
 # The master's capacity variables in [x; x_line] order (the order of every plan and direction)
 capacity_variables(MP::Model) = vcat(vec(MP[:x]), vec(MP[:x_line]))
-
-# h_U(n) = max n·x over U, the plan that attains it, and the solve time in seconds. Sets the objective
-# directly rather than with set_objective_bendersMP!(MP, "Capacity", ...; set_coeffs = -n), which
-# maximizes the same thing but logs the whole objective at every call.
-function support_outer!(MP::Model, n::AbstractVector)
-    X = capacity_variables(MP)
-    @objective(MP, Max, sum(n[i] * X[i] for i in eachindex(n) if n[i] != 0; init = AffExpr(0.0)))
-    t = @elapsed optimize!(MP)
-    termination_status(MP) == MOI.OPTIMAL ||
-        error("support_outer!: the outer LP ended with $(termination_status(MP)). INFEASIBLE means no plan meets the budget even under the cut model.")
-    return (h = objective_value(MP), x = value.(X), time = t)
-end
 
 # h_L(n) = max n·x over the verified plans (columns of Xv)
 support_inner(Xv::AbstractMatrix, n::AbstractVector) = maximum(Xv' * n)
@@ -376,24 +361,19 @@ _clear_coverage_lp!() = (COVERAGE_WORKER_LP[] = nothing; nothing)
 _support_on_worker(n, seed) = support_outer!(COVERAGE_WORKER_LP[], n; seed = seed)
 
 """
-    outer_supports(D, seeds, cuts, budgets, inputs, settings; lazy, tol, max_rounds, pids, inputs_on_workers)
+    outer_supports(D, seeds, cuts, budgets, inputs, settings; tol, max_rounds, pids, inputs_on_workers)
 
-h_U along every column of `D`, with `seeds[:, k]` the plan whose best cuts start direction k (lazy only).
+h_U along every column of `D`, with `seeds[:, k]` the plan whose best cuts start direction k.
 Returns one NamedTuple per direction (h, x, time, rounds, added, rows, capped; see support_outer!) and
 the setup time (LP build, and the shared copy of the bank with workers).
-- lazy = false: one LP on this process with every cut (outer_model), as a reference.
 - `pids` empty: one CoverageLP on this process. Otherwise one per worker in `pids` (all on this machine),
   each taking the next direction when it is free. `inputs_on_workers`: the workers already hold these
   inputs (their subproblems were built from them), so they aren't sent.
 """
 function outer_supports(D::AbstractMatrix, seeds::AbstractMatrix, cuts::CutBank, budgets::AbstractDict, inputs::Dict, settings::Dict;
-                        lazy::Bool = true, tol::Real = 1e-6, max_rounds::Integer = 100,
+                        tol::Real = 1e-6, max_rounds::Integer = 100,
                         pids::AbstractVector{<:Integer} = Int[], inputs_on_workers::Bool = false)
     K = size(D, 2)
-    if !lazy
-        t_setup = @elapsed MP = outer_model(inputs, settings, cuts, budgets)
-        return [merge(support_outer!(MP, D[:, k]), (rounds = 0, added = 0, rows = n_cuts(cuts), capped = false)) for k in 1:K], t_setup
-    end
     if isempty(pids)
         t_setup = @elapsed lp = CoverageLP(inputs, settings, cuts, budgets; tol = tol, max_rounds = max_rounds)
         return [support_outer!(lp, D[:, k]; seed = seeds[:, k]) for k in 1:K], t_setup
@@ -494,8 +474,7 @@ end
 Inner/outer comparison for the verified plans `Xv` (d × n), with directions scaled by `σ` (anchor_spread).
 `outer(D, seeds)` returns h_U along every column of D (one NamedTuple per column with at least h and
 time, as outer_supports), seeds[:, k] being the verified plan furthest along column k. Every direction
-goes to it in one call, so workers can share them out. `outer` can also be a Model with every cut
-(outer_model), solved here direction by direction. `names`: the d capacity names; `fixed`: which
+goes to it in one call, so workers can share them out. `names`: the d capacity names; `fixed`: which
 capacities have equal bounds; `aggregates`: name => indicator vector, for the totals' ranges.
 `n_directions` random directions (each two LPs, for n and −n); `ranges` adds the ±e_r and ±aggregate LPs.
 
@@ -521,9 +500,7 @@ function coverage_report(outer, Xv::AbstractMatrix, σ::AbstractVector; names::A
     end
     all_dirs = hcat(D, -D, (hcat(n, -n) for (_, _, n, _) in range_specs)...)
     seeds = Xv[:, [argmax(Xv' * n) for n in eachcol(all_dirs)]]
-    lp_results, setup_time = outer isa Model ?
-        ([merge(support_outer!(outer, n), (rounds = 0, added = 0, rows = num_constraints(outer; count_variable_in_set_constraints = false), capped = false))
-          for n in eachcol(all_dirs)], 0.0) : outer(all_dirs, seeds)
+    lp_results, setup_time = outer(all_dirs, seeds)
     h_all = [r.h for r in lp_results]
     hL_all = [support_inner(Xv, n) for n in eachcol(all_dirs)]
 
@@ -606,7 +583,7 @@ function run_coverage(solves::AbstractVector, cuts::CutBank, budgets::AbstractDi
 
     names = capacity_variable_names(inputs)
     fixed = vcat(inputs["Capacity lower bounds"] .>= inputs["Capacity upper bounds"], falses(inputs["Number of lines"]))
-    outer(D, seeds) = outer_supports(D, seeds, cuts, budgets, inputs, settings; lazy = cfg["Lazy cuts"], tol = cfg["Separation tolerance"],
+    outer(D, seeds) = outer_supports(D, seeds, cuts, budgets, inputs, settings; tol = cfg["Separation tolerance"],
                                      max_rounds = cfg["Max separation rounds"], pids = pids, inputs_on_workers = inputs_on_workers)
     report = coverage_report(outer, verified.X, σ; names = names, fixed = fixed, aggregates = technology_aggregates(inputs),
                              n_directions = cfg["Directions"], ranges = cfg["Ranges"], bootstrap = cfg["Bootstrap samples"],
