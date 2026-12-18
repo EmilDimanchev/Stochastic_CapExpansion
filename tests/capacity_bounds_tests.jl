@@ -32,6 +32,18 @@ function with_capacity_rows(SP)
 end
 
 @testset "Capacity limits as bounds" begin
+    # Generation, storage and flow limits are variable bounds, so fixing x or x_line alone would leave them at the old
+    # capacity. Only set_subproblem_capacity! may fix a subproblem's capacities in src/.
+    @testset "capacities are set only through set_subproblem_capacity!" begin
+        src = joinpath(@__DIR__, "..", "src")
+        code(path) = join((first(split(line, '#')) for line in eachline(path)), "\n")
+        fixes = [relpath(joinpath(root, f), src) for (root, _, files) in walkdir(src) for f in files
+                 if endswith(f, ".jl") && occursin(r"fix\.?\(\s*SP\[:x(_line)?\]", code(joinpath(root, f)))]
+        @test fixes == [joinpath("model", "benders", "worker_functions.jl")]
+        body = read(joinpath(src, "model", "benders", "worker_functions.jl"), String)
+        @test count(r"fix\.?\(\s*SP\[:x(_line)?\]", body) == 2   # the two lines of set_subproblem_capacity!
+    end
+
     folder = joinpath(@__DIR__, "..", "inputs", "Inputs_2z_7tech")
     settings = load_settings(folder)
     settings["Parallel flag"] = false

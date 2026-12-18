@@ -218,7 +218,7 @@ same MGA vectors and budget schedule) once with archive trimming effectively off
 once per trim rule ("recent_binding", "earliest") with a small cut cap. Objectives/gaps
 should agree across configs; the signal for which rule keeps the more useful cuts is the number
 of Benders iterations needed (a worse cut set needs more). Solve *times* are reported but are not
-meaningful at laptop scale (see CLAUDE.md traps), so don't read a performance win from them.
+meaningful at laptop scale (solves take milliseconds, mostly call overhead), so don't read a performance win from them.
 
 ==========#
 
@@ -277,7 +277,7 @@ run_cut_pool_ab_case) - to compare per solve:
     reported; solves whose SP rounds rise by more than 3, or whose separation time exceeds
     10% of their MP time, are flagged
 
-Laptop solve times are overhead-bound (see CLAUDE.md traps); read iterations / SP rounds / live
+Laptop solve times are overhead-bound (solves take milliseconds); read iterations / SP rounds / live
 cut counts, not seconds. Writes outputs/Test_<test_index>/comparison.csv.
 
 ==========#

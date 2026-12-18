@@ -431,7 +431,7 @@ function map_cut_groups(build, args::Tuple, work, n_groups::Int, payload; parall
         @sync for pid in pids
             @async remotecall_wait(_clear_cut_export_ctx!, pid)
         end
-        release_freed_memory!()    # blocking on purpose: see the GC trap in CLAUDE.md
+        release_freed_memory!()    # blocking on purpose: see gc_all_processes!
     end
     return [r for r in results]
 end

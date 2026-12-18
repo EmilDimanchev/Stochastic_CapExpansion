@@ -164,6 +164,10 @@ end
 # Hour ranges of the time blocks each scenario is split into. "Subproblems per scenario" = N gives
 # N blocks of equal numbers of whole representative periods (missing = 1, one block of every period).
 # N must divide the period count, so a block never cuts through a period and blocks are equally sized.
+# The split is exact only because no constraint links two representative periods. Anything that
+# couples periods (storage carried between weeks, a hydro budget across the year) makes it an
+# approximation, so revisit this first. Objectives and cuts match one subproblem per scenario; zonal
+# cost splits and flows can differ slightly (equally cheap flows), which isn't a bug.
 function subproblem_blocks(inputs, settings)
     first_hours, last_hours = inputs["Set of first periods"], inputs["Set of last periods"]
     n_periods = length(first_hours)
@@ -677,7 +681,9 @@ end
 
 # Blocking garbage collection on every process (main and workers) after a round of subproblem solves.
 # Like `@everywhere GC.gc()`, it returns only once every process is done, so no process starts the
-# next round still holding the last round's garbage.
+# next round still holding the last round's garbage. Keep it blocking: a fire-and-forget version
+# (remote_do(GC.gc, pid) per worker, Oct 2026) passed a unit test showing every process still collected,
+# but real runs then ran out of memory, and it was reverted. Any GC change needs a real-run memory check.
 #
 # "Worker GC threshold MB" (top-level setting) gates each process's full collection on how much it has
 # allocated since its previous forced collection here. Garbage can't exceed what was allocated, so a
@@ -721,8 +727,8 @@ function _collect_and_trim()
 end
 
 # Blocking full collection and trim on every process (see _collect_and_trim), for the boundaries of
-# GridFill's stages and the cut export. Blocking on purpose, like @everywhere GC.gc(): see the GC trap
-# in CLAUDE.md. Not used per Benders iteration (gc_all_processes!), where the trim isn't needed.
+# GridFill's stages and the cut export. Blocking on purpose, like @everywhere GC.gc(): see
+# gc_all_processes!. Not used per Benders iteration (gc_all_processes!), where the trim isn't needed.
 # Returns the total bytes of RSS given back.
 function release_freed_memory!()
     pids = procs()

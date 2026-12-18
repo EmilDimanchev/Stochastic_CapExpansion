@@ -11,7 +11,7 @@ configure_parallel_workers!, which every experiment entry point calls first):
              expressions for objectives and budget constraints, and so on.
   "della"  - one line per message, stamped with the time since the run started
              ([+HH:MM:SS]) and flushed straight away, so an OOM-killed job keeps its log up to
-             the last finished iteration (see the CLAUDE.md trap on lost .out tails). The
+             the last finished iteration (Julia block-buffers output to a file, and SIGKILL drops the buffer). The
              per-iteration detail lines are hidden; ITER| lines carry what matters from them.
 
 Detail-only messages go through log_detail, at the DETAIL level (between Debug and Info): the
