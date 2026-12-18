@@ -414,17 +414,58 @@ end
 # run_mga_on_masters!'s spread for direction_queues
 anchor_spread(X_anchor::AbstractMatrix) = vec(maximum(X_anchor; dims = 2) .- minimum(X_anchor; dims = 2))
 
-# N directions in x, one per column: n = ν./σ for ν uniform on the unit sphere of the capacities with
-# σ > 0 (zero weight on the others). A support value along n is then in units of σ.
+# N directions in x, one per column: n = ν./σ for ν a unit vector over the m capacities with σ > 0 (zero
+# weight on the others). A support value along n is then in units of σ. The ν come in orthogonal blocks of
+# up to m: the Q of a QR of an m × m Gaussian matrix, its columns' signs fixed by R's diagonal, is a
+# uniformly random rotation, so each ν is uniform on the sphere (WC stays unbiased) while the directions
+# in a block are mutually orthogonal, which spreads them better than independent draws. Directions from
+# column m + 1 on start a new, independent block.
 function random_directions(σ::AbstractVector, N::Integer, rng::AbstractRNG)
     active = findall(>(0), σ)
     isempty(active) && error("random_directions: every capacity has the same value in every anchor plan, so there is no scale to sample in.")
+    m = length(active)
     D = zeros(length(σ), N)
-    for k in 1:N
-        ν = randn(rng, length(active))
-        D[active, k] = (ν ./ norm(ν)) ./ σ[active]
+    for start in 1:m:N
+        F = qr(randn(rng, m, m))
+        Q = Matrix(F.Q) .* sign.(diag(F.R))'
+        cols = start:min(start + m - 1, N)
+        D[active, cols] = Q[:, 1:length(cols)] ./ σ[active]
     end
     return D
+end
+
+#---- Guided picks -----------------------------------------------------------------------------
+
+"""
+    guided_picks(report, k; max_similarity)
+
+Rows of `report.directions` (ranked by relative gap) for the next k guided MGA solves. The largest gaps
+first, but a candidate is skipped while the plan its outer LP reached (the maximizer of n·x over U)
+points the same way as an earlier pick's, seen from the verified plans' centre in scaled coordinates:
+cosine above `max_similarity`. Orthogonal directions can still share one vertex of U, and two MGA solves
+aimed at the same vertex mostly find the same plan. When fewer than k candidates pass, the skipped ones
+fill the rest in rank order. `report`: a run_coverage report (directions, outer_x, n_directions, σ,
+verified).
+"""
+function guided_picks(report, k::Integer; max_similarity::Real = 0.8)
+    N, σ = report.n_directions, report.σ
+    centre = vec(mean(report.verified.X; dims = 2))
+    scaled(x) = [σ[r] > 0 ? (x[r] - centre[r]) / σ[r] : 0.0 for r in eachindex(σ)]
+    unit(v) = (l = norm(v); l > 0 ? v ./ l : v)
+    target(row) = unit(scaled(report.outer_x[:, report.directions.Direction[row] + (report.directions.Sign[row] == 1 ? 0 : N)]))
+    picks, skipped, aims = Int[], Int[], Vector{Float64}[]
+    for row in 1:nrow(report.directions)
+        length(picks) == k && break
+        aim = target(row)
+        if any(dot(aim, a) > max_similarity for a in aims)
+            push!(skipped, row)
+        else
+            push!(picks, row)
+            push!(aims, aim)
+        end
+    end
+    append!(picks, skipped[1:min(length(skipped), k - length(picks))])
+    return picks
 end
 
 # WC = Σ w_L / Σ w_U over the sampled directions, and its bootstrap standard error: the spread of
@@ -476,23 +517,26 @@ Inner/outer comparison for the verified plans `Xv` (d × n), with directions sca
 time, as outer_supports), seeds[:, k] being the verified plan furthest along column k. Every direction
 goes to it in one call, so workers can share them out. `names`: the d capacity names; `fixed`: which
 capacities have equal bounds; `aggregates`: name => indicator vector, for the totals' ranges.
-`n_directions` random directions (each two LPs, for n and −n); `ranges` adds the ±e_r and ±aggregate LPs.
+`n_directions` random directions (each two LPs, for n and −n), or the columns of `directions`; `ranges`
+adds the ±e_r and ±aggregate LPs.
 
 Returns a NamedTuple: wc, wc_se, max_gap (scaled units, a lower estimate of the Hausdorff distance),
 n_directions, directions (a DataFrame, one row per direction and sign, ranked by relative gap, with the
 direction's x coefficients), ranges (a DataFrame, one row per capacity and aggregate), lp_times (s per
-direction, separation re-solves included), lp_results (outer's NamedTuples) and setup_time.
+direction, separation re-solves included), lp_results (outer's NamedTuples), setup_time, and outer_x:
+the outer LPs' maximizers of the random directions (d × 2N, column k for n_k, N + k for −n_k).
 """
 function coverage_report(outer, Xv::AbstractMatrix, σ::AbstractVector; names::AbstractVector{<:AbstractString},
                          fixed::AbstractVector{Bool} = falses(length(σ)), aggregates::AbstractDict = Dict{String, Vector{Float64}}(),
                          n_directions::Integer = 50, ranges::Bool = true, bootstrap::Integer = 1000,
-                         rng::AbstractRNG = Xoshiro(0), zero_tol::Real = COVERAGE_ZERO_MW)
+                         rng::AbstractRNG = Xoshiro(0), zero_tol::Real = COVERAGE_ZERO_MW, directions = nothing)
     size(Xv, 2) > 0 || error("coverage_report: no verified plans, so there is no inner set.")
     d = length(σ)
-    N = n_directions
 
-    # Every LP direction, in one matrix: the random n, then −n, then ±(each capacity), then ±(each total)
-    D = random_directions(σ, N, rng)
+    # Every LP direction, in one matrix: the random n, then −n, then ±(each capacity), then ±(each total).
+    # `directions` (d × N, random_directions) replaces the random draw, e.g. a guided round's block of a pool.
+    D = directions === nothing ? random_directions(σ, n_directions, rng) : Matrix{Float64}(directions)
+    N = size(D, 2)
     range_specs = Tuple{String, String, Vector{Float64}, Bool}[]
     if ranges
         append!(range_specs, [(names[r], "capacity", Float64.(1:d .== r), fixed[r]) for r in 1:d])
@@ -531,7 +575,8 @@ function coverage_report(outer, Xv::AbstractMatrix, σ::AbstractVector; names::A
         push!(range_rows, (name, kind, lo_L, hi_L, lo_U, hi_U, range_label(lo_L, hi_L, lo_U, hi_U; fixed = is_fixed, tol = zero_tol)))
     end
     return (wc = wc.wc, wc_se = wc.se, max_gap = maximum(gap), n_directions = N, directions = directions, ranges = range_rows,
-            lp_times = [r.time for r in lp_results], lp_results = lp_results, setup_time = setup_time)
+            lp_times = [r.time for r in lp_results], lp_results = lp_results, setup_time = setup_time,
+            outer_x = reduce(hcat, [r.x for r in lp_results[1:2N]]))
 end
 
 #---- From a run's results ---------------------------------------------------------------------
@@ -544,14 +589,15 @@ own θ), the outer LPs from `cuts` (a CutBank in \$) and `budgets` (a budget spe
 anchor plans (the solves named in `anchors`). `cfg` is the "Coverage settings" block; with a "Budget
 tolerance" ε > 0 the set measured is P(δ + ε) (relax_budgets), on both sides (coverage_budget_tolerance
 gives ε, by default the MGA solves' own). `pids`: workers for the outer LPs, one LP each (empty: on this
-process); `inputs_on_workers`: they already hold `inputs` (see outer_supports).
+process); `inputs_on_workers`: they already hold `inputs` (see outer_supports). `directions`: test
+directions to use instead of `cfg["Directions"]` random ones (coverage_report).
 
 Returns the report, extended with the verified and rejected plans, the plans found outside U (should be
 none), the cut validity excess at the solved plans, and the time of those checks.
 """
 function run_coverage(solves::AbstractVector, cuts::CutBank, budgets::AbstractDict, inputs::Dict, settings::Dict;
                       anchors::AbstractVector{<:AbstractString}, cfg::AbstractDict, rng::AbstractRNG = Xoshiro(something(settings["Seed"], 0)),
-                      pids::AbstractVector{<:Integer} = Int[], inputs_on_workers::Bool = false)
+                      pids::AbstractVector{<:Integer} = Int[], inputs_on_workers::Bool = false, directions = nothing)
     ε = coverage_budget_tolerance(cfg, settings)
     budgets = relax_budgets(budgets, ε)     # P(δ + ε): both sides use the same budget
     verified = verified_plans(solves, budgets, inputs, settings)
@@ -587,7 +633,7 @@ function run_coverage(solves::AbstractVector, cuts::CutBank, budgets::AbstractDi
                                      max_rounds = cfg["Max separation rounds"], pids = pids, inputs_on_workers = inputs_on_workers)
     report = coverage_report(outer, verified.X, σ; names = names, fixed = fixed, aggregates = technology_aggregates(inputs),
                              n_directions = cfg["Directions"], ranges = cfg["Ranges"], bootstrap = cfg["Bootstrap samples"],
-                             rng = rng)
+                             rng = rng, directions = directions)
     return merge(report, (verified = verified, outside = outside, cut_validity = validity, n_cuts = n_cuts(cuts),
                           check_time = t_checks, n_workers = length(pids), σ = σ, budgets = budgets, ε = ε))
 end

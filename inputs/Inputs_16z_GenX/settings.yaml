@@ -155,6 +155,7 @@ Coverage settings: # certified coverage of the near-optimal set after exploratio
   Guided directions: false # true: MGA directions are chosen in rounds, the test directions with the largest gap between the verified plans and the cut model, instead of random ones ("Vector type"). "MGA vectors" stays the most to solve
   Directions per round: 4 # guided: MGA directions solved between coverage measurements (with several "MGA masters", at least their number keeps them all busy)
   Coverage target: 0.05 # guided: stop once WC >= 1 - this
+  Max pick similarity: 0.8 # guided: skip a candidate whose outer-LP plan points the same way as an earlier pick's (cosine above this, seen from the verified plans' centre in scaled coordinates), unless too few candidates are left
 
 Cut export settings: # pruned cut archive for the Grid Options Explorer, see src/results/Export_cuts.jl
   Export cuts: true # true: write Summary/cut_archive_<Summary name>.h5 at the end of the run

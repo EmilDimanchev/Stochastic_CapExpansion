@@ -390,7 +390,9 @@ end
 # Stage 3, guided ("Coverage settings" → "Guided directions"; random directions are the default). In
 # rounds: measure coverage (run_coverage, without the capacity ranges, on fresh random test directions
 # each round), stop once WC >= 1 − "Coverage target", else solve the "Directions per round" test
-# directions with the largest relative gap (h_U − h_L)/w_U as MGA vectors, on one master or several.
+# directions with the largest relative gap (h_U − h_L)/w_U as MGA vectors (skipping candidates aimed at
+# the same part of U as an earlier pick, guided_picks), on one master or several. The candidates are
+# drawn once for the whole run, in orthogonal blocks, one block per round.
 # An MGA solve along n whose plan is verified closes the gap along n (note, Proposition 7), so each round
 # goes where the verified plans are furthest from what the cuts allow. Stops after `iterations` vectors
 # at most. Returns the vectors solved.
@@ -400,19 +402,27 @@ function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matr
     anchors = ["Risk_Weight_$w" for w in ANCHOR_RISK_WEIGHTS]
     round_cfg = merge(cfg, Dict("Ranges" => false))
     budget = n_masters > 1 ? nothing : add_mga_budget!(run, extreme_values)
+    # Every round's candidate directions, drawn once: round r takes block r of N columns. Directions come
+    # in orthogonal blocks of up to the number of varying capacities (random_directions), so consecutive
+    # rounds probe directions orthogonal to the earlier rounds' too, until that number is used up.
+    N, per_round = cfg["Directions"], cfg["Directions per round"]
+    σ = anchor_spread(reduce(hcat, [fs.x for fs in run.bank if fs.name in anchors]))
+    pool = random_directions(σ, N * (cld(iterations, per_round) + 1), Xoshiro(something(run.settings["Seed"], 0)))
     vectors = Vector{Float64}[]
     pass = 0
     @info("=== Guided MGA: up to $iterations directions, $(cfg["Directions per round"]) per round, until WC >= $(1 - cfg["Coverage target"])")
     while length(vectors) < iterations
         pass += 1
         report = run_coverage(run.bank, coverage_cut_bank(run, Ref(nothing)), budget_spec, run.inputs, run.settings;
-                              anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass), coverage_workers(run)...)
+                              anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass),
+                              directions = pool[:, (pass - 1) * N + 1 : pass * N], coverage_workers(run)...)
         @info(@sprintf("COVERAGE| round %d, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ", pass, length(vectors), report.wc, report.wc_se, report.max_gap))
         if report.wc >= 1 - cfg["Coverage target"]
             @info("Guided MGA: coverage target reached after $(length(vectors)) directions")
             break
         end
-        new = guided_vectors(report.directions, min(cfg["Directions per round"], iterations - length(vectors)))
+        rows = guided_picks(report, min(per_round, iterations - length(vectors)); max_similarity = cfg["Max pick similarity"])
+        new = guided_vectors(report.directions, rows)
         first = length(vectors) + 1
         append!(vectors, new)
         if n_masters > 1
@@ -427,13 +437,13 @@ function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matr
     return vectors
 end
 
-# The MGA vectors of the first k rows of a coverage report's directions (ranked by relative gap). A row's
-# n_* columns are the direction n to maximize; an MGA vector is minimized, so it is −n, rescaled to the
-# length of generate_weights' random vectors (1000 per capacity on average) so the solves see the same
-# objective scale either way.
-function guided_vectors(directions::DataFrame, k::Int)
+# The MGA vectors of rows `rows` of a coverage report's directions (guided_picks). A row's n_* columns are
+# the direction n to maximize; an MGA vector is minimized, so it is −n, rescaled to the length of
+# generate_weights' random vectors (1000 per capacity on average) so the solves see the same objective
+# scale either way.
+function guided_vectors(directions::DataFrame, rows::AbstractVector{<:Integer})
     columns = filter(c -> startswith(c, "n_"), names(directions))
-    return [(v = -Vector{Float64}(collect(directions[i, columns])); v .* (1000 * sqrt(length(v)) / norm(v))) for i in 1:min(k, nrow(directions))]
+    return [(v = -Vector{Float64}(collect(directions[i, columns])); v .* (1000 * sqrt(length(v)) / norm(v))) for i in rows]
 end
 
 # Where run_coverage solves its outer LPs: one per subproblem worker, which already holds the run's

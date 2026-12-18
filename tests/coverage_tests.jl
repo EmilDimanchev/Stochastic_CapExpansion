@@ -247,10 +247,39 @@ end
 
     @testset "Guided MGA vectors are −n at the random vectors' scale" begin
         directions = DataFrame(Rank = 1:2, relative_gap = [0.5, 0.2], n_a = [1.0, 0.0], n_b = [0.0, -2.0])
-        v = guided_vectors(directions, 3)
+        v = guided_vectors(directions, [1, 2])
         @test length(v) == 2
         @test v[1] ≈ [-1000 * sqrt(2), 0.0]
         @test v[2] ≈ [0.0, 1000 * sqrt(2)]
+        @test guided_vectors(directions, [2]) == v[2:2]
+    end
+
+    @testset "Random directions come in orthogonal blocks, uniform on the sphere" begin
+        σ = [2.0, 0.0, 1.0, 4.0]                      # capacity 2 doesn't vary: no weight on it
+        D = random_directions(σ, 7, Xoshiro(1))       # blocks of 3: columns 1:3, 4:6, 7
+        @test all(D[2, :] .== 0)
+        Z = D .* σ                                     # back to scaled coordinates
+        @test Z[:, 1:3]' * Z[:, 1:3] ≈ I(3) atol = 1e-12
+        @test Z[:, 4:6]' * Z[:, 4:6] ≈ I(3) atol = 1e-12
+        @test norm(Z[:, 7]) ≈ 1
+        # Uniform: the mean of many directions is ~0 and each coordinate's second moment is 1/m
+        big = random_directions(ones(3), 30_000, Xoshiro(2))
+        @test maximum(abs, mean(big; dims = 2)) < 0.02
+        @test all(abs.(vec(mean(big .^ 2; dims = 2)) .- 1 / 3) .< 0.01)
+        # Each block's first column is a fresh draw, not a fixed axis
+        @test random_directions(ones(3), 1, Xoshiro(3)) != random_directions(ones(3), 1, Xoshiro(4))
+    end
+
+    @testset "Guided picks skip candidates aimed at the same part of U" begin
+        # Verified plans centred at 0. Rows 1 and 2 reach the same outer plan, row 3 another one.
+        # Row k of the ranking is direction k with sign +1, so its maximizer is column k of outer_x.
+        directions = DataFrame(Rank = 1:3, Direction = 1:3, Sign = [1, 1, 1], relative_gap = [0.5, 0.4, 0.3])
+        report = (directions = directions, n_directions = 3, σ = [1.0, 1.0],
+                  verified = (X = [-1.0 1.0; -1.0 1.0],),
+                  outer_x = [5.0 5.1 0.0 0 0 0; 0.0 0.2 5.0 0 0 0])
+        @test guided_picks(report, 2) == [1, 3]
+        @test guided_picks(report, 3) == [1, 3, 2]                     # the skipped one fills the rest
+        @test guided_picks(report, 2; max_similarity = 1.0) == [1, 2]  # no filter: rank order
     end
 
     @testset "The report on the toy" begin
