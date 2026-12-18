@@ -376,7 +376,8 @@ function run_coverage_stage!(run::ExplorationRun, extreme_values, cut_store)
     @info("=== Coverage measure")
     try
         report = run_coverage(run.bank, coverage_cut_bank(run, cut_store), mga_budget_spec(extreme_values, run.settings["Budget settings"]),
-                              run.inputs, run.settings; anchors = ["Risk_Weight_$w" for w in ANCHOR_RISK_WEIGHTS], cfg = cfg)
+                              run.inputs, run.settings; anchors = ["Risk_Weight_$w" for w in ANCHOR_RISK_WEIGHTS], cfg = cfg,
+                              coverage_workers(run)...)
         log_coverage(report)
         write_coverage_csvs(report, run.summary_folder)
         return report
@@ -405,7 +406,7 @@ function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matr
     while length(vectors) < iterations
         pass += 1
         report = run_coverage(run.bank, coverage_cut_bank(run, Ref(nothing)), budget_spec, run.inputs, run.settings;
-                              anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass))
+                              anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass), coverage_workers(run)...)
         @info(@sprintf("COVERAGE| round %d, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ", pass, length(vectors), report.wc, report.wc_se, report.max_gap))
         if report.wc >= 1 - cfg["Coverage target"]
             @info("Guided MGA: coverage target reached after $(length(vectors)) directions")
@@ -434,6 +435,12 @@ function guided_vectors(directions::DataFrame, k::Int)
     columns = filter(c -> startswith(c, "n_"), names(directions))
     return [(v = -Vector{Float64}(collect(directions[i, columns])); v .* (1000 * sqrt(length(v)) / norm(v))) for i in 1:min(k, nrow(directions))]
 end
+
+# Where run_coverage solves its outer LPs: one per subproblem worker, which already holds the run's
+# inputs (they built its subproblems), or on this process when the subproblems are here. The workers are
+# idle between MGA rounds and after GridFill, when coverage is measured.
+coverage_workers(run::ExplorationRun) =
+    on_workers(run.SPs) ? (pids = sort!(collect(keys(run.SPs.owners))), inputs_on_workers = true) : (pids = Int[], inputs_on_workers = false)
 
 # Every cut of the run as a CutBank ($): GridFill's cut store when it ran (shared, not copied; its
 # solves' βb were freed), else the pool's cuts and the bank's final solves collected into a new table,

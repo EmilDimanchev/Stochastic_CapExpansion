@@ -39,8 +39,11 @@ function coverage_from_files(inputs_folder::AbstractString, cut_path::AbstractSt
     inputs = load_input_data(inputs_folder, settings)
     cuts, solves = coverage_files(cut_path, outcomes_path, inputs)
     budgets = mga_budget_spec(anchor_extreme_values(solves, inputs, settings), settings["Budget settings"])
+    # With "Parallel flag" and workers, one outer LP per worker; the inputs are sent, since these workers
+    # may hold another case's (or none)
+    pids = settings["Parallel flag"] && nworkers() > 0 && workers() != [myid()] ? workers() : Int[]
     report = run_coverage(solves, cuts, budgets, inputs, settings; anchors = ["Risk_Weight_$w" for w in ANCHOR_RISK_WEIGHTS],
-                          cfg = settings["Coverage settings"])
+                          cfg = settings["Coverage settings"], pids = pids)
     log_coverage(report)
     write_coverage_csvs(report, output_folder)
     return report

@@ -40,7 +40,8 @@ end
 cov_toy_settings(B; scale = 10.0) = Dict{String,Any}("Solver" => "HiGHS", "Risk aversion flag" => true, "CRM flag" => false,
     "Scaling factor cost" => scale, "Value-at-Risk percent" => 0.2, "Subproblems per scenario" => B, "Seed" => 3)
 
-const COV_CFG = Dict{String,Any}("Budget tolerance" => 1e-9, "Cut subset" => "all", "Directions" => 20, "Ranges" => true, "Bootstrap samples" => 200)
+const COV_CFG = Dict{String,Any}("Budget tolerance" => 1e-9, "Cut subset" => "all", "Directions" => 20, "Ranges" => true, "Bootstrap samples" => 200,
+                                "Lazy cuts" => true, "Separation tolerance" => 1e-6, "Max separation rounds" => 100)
 
 # Every piece of the toy cost as a cut: U = P
 cov_all_pieces(tc::ToyCost, B) = CutBank([tc.a[g, :] for g in axes(tc.a, 1)], [Matrix(tc.c[g, :, :]') for g in axes(tc.a, 1)], B)
@@ -254,11 +255,73 @@ end
         # Widths are in units of σ: scaling a capacity's spread scales nothing else
         @test all(report.directions.width_outer .> 0)
     end
+
+    @testset "Lazy cuts give the support values of the LP with every cut" begin
+        # Tangent cuts from many solves, so most of the bank is never needed and separation has work to do
+        many = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 60))
+        MP_all = outer_model(t.inputs, t.settings, many, t.budgets)
+        lp = CoverageLP(t.inputs, t.settings, many, t.budgets)
+        D = randn(t.rng, t.d, 12)
+        seeds = V.X[:, [argmax(V.X' * n) for n in eachcol(D)]]
+        full = [support_outer!(MP_all, n).h for n in eachcol(D)]
+        lazy = [support_outer!(lp, D[:, k]; seed = seeds[:, k]) for k in axes(D, 2)]
+        @test [r.h for r in lazy] ≈ full atol = 1e-6
+        @test !any(r.capped for r in lazy)
+        @test n_rows(lp) < n_cuts(many)
+        # From an empty LP (no seed), separation alone finds the cuts
+        r0 = support_outer!(CoverageLP(t.inputs, t.settings, many, t.budgets), D[:, 1])
+        @test r0.h ≈ full[1] atol = 1e-6
+        @test r0.rounds > 0
+        # Stopped before any separation: fewer cuts, so still an upper bound on h_U
+        rc = support_outer!(CoverageLP(t.inputs, t.settings, many, t.budgets; max_rounds = 0), D[:, 1])
+        @test rc.capped
+        @test rc.h >= full[1] - 1e-7
+        # The batch entry point, lazy or with every cut, and the report built on it
+        batch, _ = outer_supports(D, seeds, many, t.budgets, t.inputs, t.settings)
+        reference, _ = outer_supports(D, seeds, many, t.budgets, t.inputs, t.settings; lazy = false)
+        @test [r.h for r in batch] ≈ [r.h for r in reference] atol = 1e-6
+        σ = anchor_spread(V.X)
+        names = capacity_variable_names(t.inputs)
+        by_model = coverage_report(MP_all, V.X, σ; names = names, n_directions = 10, bootstrap = 50, rng = Xoshiro(5))
+        by_lazy = coverage_report((D, S) -> outer_supports(D, S, many, t.budgets, t.inputs, t.settings), V.X, σ;
+                                  names = names, n_directions = 10, bootstrap = 50, rng = Xoshiro(5))
+        @test by_lazy.wc ≈ by_model.wc atol = 1e-6
+        @test by_lazy.ranges.outer_max ≈ by_model.ranges.outer_max atol = 1e-6
+        @test by_lazy.ranges.outer_min ≈ by_model.ranges.outer_min atol = 1e-6
+    end
+end
+
+# Outer LPs on two workers, one CoverageLP each, against the same LPs on this process. Starts two worker
+# processes and loads the model code on them (about a minute), so it runs with the integration tests.
+function test_coverage_workers()
+    @testset "Outer LPs on workers match this process" begin
+        t = cov_toy(seed = 2)
+        V = verified_plans(cov_plans(t), t.budgets, t.inputs, t.settings)
+        many = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 40))
+        D = randn(t.rng, t.d, 9)
+        seeds = V.X[:, [argmax(V.X' * n) for n in eachcol(D)]]
+        here, _ = outer_supports(D, seeds, many, t.budgets, t.inputs, t.settings)
+        pids = addprocs(2)
+        try
+            load_model_code!(pids)
+            sent, _ = outer_supports(D, seeds, many, t.budgets, t.inputs, t.settings; pids = pids)
+            @test [r.h for r in sent] ≈ [r.h for r in here] atol = 1e-6
+            # Inputs the workers already hold, as after build_all_subproblems (risk_pareto's coverage_workers)
+            foreach(pid -> remotecall_wait(_set_worker_problem_data!, pid, t.inputs, t.settings, 0), pids)
+            cached, _ = outer_supports(D, seeds, many, t.budgets, t.inputs, t.settings; pids = pids, inputs_on_workers = true)
+            @test [r.h for r in cached] ≈ [r.h for r in here] atol = 1e-6
+            @test all(pid -> remotecall_fetch(() -> Main.COVERAGE_WORKER_LP[] === nothing, pid), pids)   # cleared after the call
+        finally
+            rmprocs(pids)
+        end
+    end
 end
 
 #---- Integration: a short 2-zone run with the coverage measure on --------------------------------
 
 if COVERAGE_TEST_INTEGRATION
+    test_coverage_workers()
+
     @testset "Coverage on a short 2-zone run" begin
         folder = joinpath(@__DIR__, "..", "inputs", "Inputs_2z_7tech")
         settings = load_settings(folder)
