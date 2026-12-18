@@ -287,8 +287,14 @@ function test_design_csv_evaluation(test_index = "design_csv")
     settings["Scenarios"]["Weather"]["Count"] = 1
     inputs = load_input_data(inputs_folder, settings)
     R = length(inputs["Resources"])
-    planner_file = joinpath("experiments", "designs", "run13_planner_designs.csv")
-    ra_file = joinpath("experiments", "designs", "run13_RA_planner_designs.csv")
+    # The run13 designs predate zone 2's battery, so they get a Battery_Z2 column of 0 (in a temporary copy,
+    # same file names). Their Investment_B values reflect the old costs; only parsing and evaluation are checked.
+    copies = mktempdir()
+    planner_file, ra_file = map(("run13_planner_designs.csv", "run13_RA_planner_designs.csv")) do name
+        df = CSV.read(joinpath("experiments", "designs", name), DataFrame)
+        "Battery_Z2" in names(df) || insertcols!(df, findfirst(==("Battery_Z1"), names(df)) + 1, "Battery_Z2" => 0.0)
+        CSV.write(joinpath(copies, name), df)
+    end
 
     # Parsing
     for (file, n) in ((planner_file, 500), (ra_file, 100))

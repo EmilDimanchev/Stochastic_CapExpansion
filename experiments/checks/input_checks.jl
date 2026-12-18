@@ -66,8 +66,10 @@ function test_cost_construction(test_index = "cost_construction")
 
     settings = load_settings(INPUT_CHECK_FOLDER)
     inputs = load_input_data(INPUT_CHECK_FOLDER, settings)
-    expected = Dict("Gas-z1" => 138_000, "Gas turbine-z1" => 126_000, "Wind-z1" => 213_000, "Solar-z1" => 127_000,
-                    "Coal-z1" => 497_000, "Nuclear-z1" => 1_068_000, "Battery-z1" => 112_000)
+    # Annualized $/MW-yr from the 2030 inputs (Nov 9, 2026: EIA AEO2026 for thermal, NREL ATB 2030 for wind, solar
+    # and battery). Pins the numbers so a change to the cost files or their conversion shows up here.
+    expected = Dict("Gas-z1" => 111_319, "Gas turbine-z1" => 119_187, "Wind-z1" => 135_104, "Solar-z1" => 119_145,
+                    "Coal-z1" => 410_739, "Nuclear-z1" => 770_621, "Battery-z1" => 163_015)
     for (resource, cost) in expected
         actual = inputs["Investment costs"][findfirst(==(resource), inputs["Resources"])]
         @assert isapprox(actual, cost; rtol = 0.005) "$resource: $actual vs $cost"
@@ -81,7 +83,7 @@ function test_cost_construction(test_index = "cost_construction")
     resources = inputs["Generation resources"]
     @assert inputs["Variable costs"][findfirst(==("Gas-z1"), resources), :] ≈ 6.5 .* gas_prices .+ 3.9
     @assert inputs["Variable costs"][findfirst(==("Gas turbine-z2"), resources), :] ≈ 10.7 .* gas_prices .+ 4.25
-    @assert all(inputs["Variable costs"][findfirst(==("Coal-z1"), resources), :] .≈ 10.4 * 1.47 + 4.4)
+    @assert all(inputs["Variable costs"][findfirst(==("Coal-z1"), resources), :] .≈ 10.4 * 2.45 + 4.4)   # coal at $2.45/MMBtu (Fuels.csv)
     @assert all(inputs["Variable costs"][findfirst(==("Wind-z1"), resources), :] .== 0)
 
     # Wind and solar stay within 7% of Lazard's LCOE range at Lazard's capacity factors
@@ -259,7 +261,7 @@ function test_input_conversion(test_index = "input_conversion")
 end
 
 function test_scenario_counts_end_to_end(test_index = "scenario_counts")
-    capacity_share = [0.10, 0.05, 0.05, 0.03, 0.30, 0.15, 0.30, 0.15, 0.10, 0.05, 0.02, 0.02, 0.05]
+    capacity_share = [0.10, 0.05, 0.05, 0.03, 0.30, 0.15, 0.30, 0.15, 0.10, 0.05, 0.02, 0.02, 0.05, 0.05]   # one per resource, Battery-z2 last
     for counts in ((5, 5, 5), (1, 1, 1), (2, 3, 4))
         settings = load_settings(INPUT_CHECK_FOLDER)
         for (name, count) in zip(("Demand", "Gas", "Weather"), counts)
@@ -372,6 +374,9 @@ function test_genx_conversion(test_index = "genx_conversion")
     settings["Parallel flag"] = false
     settings["Solver"] = "HiGHS"
     settings["CRM flag"] = false
+    # Subproblems return hourly series (Net Flow below) only when the case files will be written
+    settings["Run settings"]["Write case files"] = true
+    settings["Write all scenarios flag"] = true
     @assert settings["Max nse"] ≈ [0.933, 0.04, 0.024, 0.003] && settings["Cost of nonserved energy"] == [2000.0, 1800.0, 1100.0, 400.0]
     inputs = load_input_data(new, settings)
     resources = inputs["Resources"]
