@@ -16,7 +16,6 @@ GridFill sampler: entry points (src/model/sampling)
   test_final_plan_units()               - a solve returns the plan whose convergence was checked; MGA plans meet every budget at once (tests/final_plan_tests.jl)
   test_capacity_bounds_units()          - subproblem capacity limits as variable bounds give the same costs and cuts as rows (tests/capacity_bounds_tests.jl)
   test_cut_rows_units()                 - cuts added without JuMP expressions are the rows JuMP would add (tests/cut_rows_tests.jl)
-  test_nearest_distance_memory()        - memory/time of nearest_distance, full vs chunked, at Della sizes (needs ~3 GB)
   cut_export_test_laptop("cx_1")        - gridfill_test_laptop with the cut export on
 
 =======================#
@@ -32,7 +31,6 @@ test_reevaluate_plans_units(test_index = "reevaluate_plans_units") = include(joi
 test_final_plan_units(test_index = "final_plan_units") = include(joinpath(@__DIR__, "..", "..", "tests", "final_plan_tests.jl"))
 test_capacity_bounds_units(test_index = "capacity_bounds_units") = include(joinpath(@__DIR__, "..", "..", "tests", "capacity_bounds_tests.jl"))
 test_cut_rows_units(test_index = "cut_rows_units") = include(joinpath(@__DIR__, "..", "..", "tests", "cut_rows_tests.jl"))
-test_nearest_distance_memory(test_index = "nearest_distance_memory") = include(joinpath(@__DIR__, "..", "..", "tests", "nearest_distance_memory.jl"))
 
 # Laptop inputs, workers and subproblems. `fast` uses one gas and one weather scenario, keeping
 # demand uncertainty on.

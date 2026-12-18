@@ -49,7 +49,7 @@ end
 # Cuts in the pool, live and archived
 pool_size(run::ExplorationRun) = length(run.cut_pool.live) + n_archived(run.cut_pool)
 
-# Optional per-run diagnostics (used by test_cut_trim_rules / test_cut_pool_ab): SP rounds
+# Optional per-run diagnostics (used by test_cut_trim_rules): SP rounds
 # (= Benders iterations), MP solves including separation re-solves, live cuts at the first
 # MP solve, MP and separation time, and the pool size (live + archived) before/after.
 function log_run!(run::ExplorationRun, label, out, archive_before, pool_after)

@@ -3,11 +3,8 @@
 Cut pool tests (src/model/benders/cut_pool.jl), run against a real laptop-sized MP without a
 full Benders loop:
 
-  test_cut_management - archive -> restore round trip reproduces cuts exactly, trim_cuts!
-                        keeps the expected cuts under both rules, and times three deletion
-                        patterns at production batch sizes: (a) constraint_by_name + scalar
-                        delete (the original pattern), (b) cached refs + scalar delete, (c)
-                        the pool's _archive! (archive copy + batched delete).
+  test_cut_management - archive -> restore round trip reproduces cuts exactly, and trim_cuts!
+                        keeps the expected cuts under both rules.
   test_cut_pool       - the vectorised archive check matches JuMP's own evaluation (before
                         and after compaction), most_violated orders and caps correctly,
                         separate! leaves nothing violated, and seed!/prune! manage the
@@ -93,47 +90,8 @@ function test_cut_management(test_index = "cut_mgmt")
     @assert trim_cuts!(MP_t, pool_t) == (0, 0) "trim should be a no-op under the cap"
     @info("trim_cuts! trims live + archived cuts and keeps the expected ones for both rules.")
 
-    # --- Performance: constraint_by_name/scalar (a) vs cached refs/scalar (b) vs the pool's
-    # batched _archive! (c), at a production-scale batch size. The batch-delete win comes
-    # from avoiding an O(total constraints) reindex/resync per deleted cut in HiGHS.jl/
-    # Gurobi.jl, which only shows up clearly once the batch size is in the thousands.
-    n_perf = 3000
-    refill_iter = Ref(n_iterations)
-    rng = MersenneTwister(2)
-    fresh_batch!() = begin
-        refs = Dict{String, ConstraintRef}()
-        while length(refs) < n_perf
-            refill_iter[] += 1
-            merge!(refs, _add_random_cuts!(MP, inputs, settings, refill_iter[], "cuttest_refill", rng))
-        end
-        return collect(keys(refs))[1:n_perf], refs
-    end
-
-    names_a, _ = fresh_batch!()
-    t_a = @elapsed for n in names_a
-        delete(MP, constraint_by_name(MP, n))
-    end
-    @info("(a) constraint_by_name + scalar delete: removed $(n_perf) cuts in $(round(t_a; digits=4))s")
-
-    names_b, refs_b = fresh_batch!()
-    t_b = @elapsed for n in names_b
-        delete(MP, refs_b[n])
-    end
-    @info("(b) cached refs + scalar delete: removed $(n_perf) cuts in $(round(t_b; digits=4))s")
-
-    names_c, refs_c = fresh_batch!()
-    add_cuts!(pool, refs_c)
-    t_c = @elapsed _archive!(pool, MP, names_c)
-    @info("(c) _archive! (archive copy + batched delete): removed $(n_perf) cuts in $(round(t_c; digits=4))s")
-
-    speedup_cache = t_a / max(t_b, 1e-9)
-    speedup_batch = t_b / max(t_c, 1e-9)
-    speedup_total = t_a / max(t_c, 1e-9)
-    @info("[$(test_index)] Speedup from cached refs alone: $(round(speedup_cache; digits=1))x; from batching on top: $(round(speedup_batch; digits=1))x; combined: $(round(speedup_total; digits=1))x")
-
-    return (n_perf = n_perf, scalar_by_name_time = t_a, scalar_cached_time = t_b, batched_time = t_c,
-            speedup_cache = speedup_cache, speedup_batch = speedup_batch, speedup_total = speedup_total,
-            total_cuts = total_cuts)
+    @info("[$(test_index)] PASSED: archive/restore round trip and trim_cuts! under both rules.")
+    return true
 end
 
 function test_cut_pool(test_index = "cut_pool")
@@ -261,101 +219,6 @@ function test_cut_trim_rules(test_index = "cut_trim"; cuts_retained_small::Int =
     return summaries
 end
 
-
-#=========
-
-Cut pool A/B: runs the laptop risk-pareto + MGA exploration (anchors, then `n_vectors` MGA
-vectors with budget tightening and wing caps) on this checkout, writing the Summary CSV and the
-per-solve run log to outputs/Test_<test_index>/new. Pass `old_folder` - the same run made with
-the pre-pool code (its run log only has label/iterations/mp_time/archive_before columns; the
-old code reads the flat pre-groups settings keys, so set "Iterations" there rather than reuse
-run_cut_pool_ab_case) - to compare per solve:
-
-  - final capacity mix and Transformed / CVaR / EV / Inv values must agree within the 0.1%
-    convergence tolerance
-  - SP rounds, MP solves, live cuts at the first MP solve, MP time and separation time are
-    reported; solves whose SP rounds rise by more than 3, or whose separation time exceeds
-    10% of their MP time, are flagged
-
-Laptop solve times are overhead-bound (solves take milliseconds); read iterations / SP rounds / live
-cut counts, not seconds. Writes outputs/Test_<test_index>/comparison.csv.
-
-==========#
-
-function run_cut_pool_ab_case(folder::String; n_vectors::Int = 3, cut_settings::AbstractDict = Dict())
-    inputs_folder = joinpath("inputs", "Inputs_2z_7tech")
-    settings = load_settings(inputs_folder)
-    inputs = load_input_data(inputs_folder, settings)
-    configure_parallel_workers!(settings)
-    SPs = build_all_subproblems(inputs, settings)
-    summary_folder = joinpath(folder, "Summary")
-    mkpath(summary_folder)
-    run_log = []
-    run_stochastic_exploration_risk_pareto(SPs, inputs, settings, joinpath(folder, "Pareto"), summary_folder;
-        budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => true),
-        mapping_settings = Dict("Mapping" => false),
-        run_settings = Dict("Summary name" => "pareto", "Run log" => run_log, "MGA vectors" => n_vectors),
-        cut_settings = cut_settings)
-    CSV.write(joinpath(folder, "run_log.csv"), DataFrame(run_log))
-    return run_log
-end
-
-function test_cut_pool_ab(test_index = "cut_pool_ab"; n_vectors::Int = 3, old_folder::Union{String, Nothing} = nothing, run_new::Bool = true)
-    root = joinpath("outputs", "Test_"*string(test_index))
-    new_folder = joinpath(root, "new")
-    run_new && run_cut_pool_ab_case(new_folder; n_vectors = n_vectors)
-    old_folder === nothing && return nothing
-    comparison = compare_cut_pool_ab(old_folder, new_folder)
-    CSV.write(joinpath(root, "comparison.csv"), comparison)
-    return comparison
-end
-
-function compare_cut_pool_ab(old_folder::String, new_folder::String; tol = 1e-3)
-    read_summary(f) = CSV.read(joinpath(f, "Summary", "Summary_pareto.csv"), DataFrame)
-    sum_old, sum_new = read_summary(old_folder), read_summary(new_folder)
-    log_old = CSV.read(joinpath(old_folder, "run_log.csv"), DataFrame)
-    log_new = CSV.read(joinpath(new_folder, "run_log.csv"), DataFrame)
-    cap_cols = names(sum_old)[1:findfirst(==("Index"), names(sum_old))-1]
-
-    # Transformed cost, with each run's own anchor-based transform (as in the driver)
-    function transformed(df)
-        row(w) = df[findfirst(==("Risk_Weight_"*string(w)), df.Index), :]
-        a0, a1 = row(0.0), row(1.0)
-        k_cvar = 1 / (a1.CVaR_OpCost - a0.CVaR_OpCost)
-        k_sys = 1 / (a0.EV_SystemCost - a1.EV_SystemCost)
-        return k_cvar .* df.CVaR_OpCost .+ k_sys .* df.EV_SystemCost
-    end
-    sum_old.Transformed, sum_new.Transformed = transformed(sum_old), transformed(sum_new)
-
-    reldiff(a, b) = abs(b - a) / max(abs(a), 1.0)
-    rows = []
-    for r_new in eachrow(sum_new)
-        i_old = findfirst(==(r_new.Index), sum_old.Index)
-        i_old === nothing && (@warn("Solve $(r_new.Index) has no old counterpart"); continue)
-        r_old = sum_old[i_old, :]
-        l_old = log_old[findfirst(==(r_new.Index), log_old.label), :]
-        l_new = log_new[findfirst(==(r_new.Index), log_new.label), :]
-        diffs = (cap = maximum(reldiff(r_old[c], r_new[c]) for c in cap_cols),
-                 transformed = reldiff(r_old.Transformed, r_new.Transformed),
-                 cvar = reldiff(r_old.CVaR_OpCost, r_new.CVaR_OpCost),
-                 ev = reldiff(r_old.EV_OpCost, r_new.EV_OpCost),
-                 inv = reldiff(r_old.Investment_Cost, r_new.Investment_Cost))
-        flags = String[]
-        maximum(values(diffs)) > tol && push!(flags, "result_mismatch")
-        l_new.sp_rounds - l_old.iterations > 3 && push!(flags, "sp_rounds_up")
-        l_new.sep_time > 0.1 * l_new.mp_time && push!(flags, "sep_time_gt_10pct")
-        push!(rows, (solve = r_new.Index,
-                     sp_rounds_old = l_old.iterations, sp_rounds_new = l_new.sp_rounds, mp_solves_new = l_new.mp_solves,
-                     live_at_start_old = l_old.archive_before, live_at_start_new = l_new.live_at_start,
-                     mp_time_old = l_old.mp_time, mp_time_new = l_new.mp_time, sep_time_new = l_new.sep_time,
-                     maxreldiff_cap = diffs.cap, reldiff_transformed = diffs.transformed, reldiff_cvar = diffs.cvar,
-                     reldiff_ev = diffs.ev, reldiff_inv = diffs.inv, flags = join(flags, ";")))
-    end
-    df = DataFrame(rows)
-    n_flag = count(!isempty, df.flags)
-    @info("Cut pool A/B: $(nrow(df)) solves compared, $n_flag flagged; SP rounds old/new = $(sum(df.sp_rounds_old))/$(sum(df.sp_rounds_new)), live cuts at first MP old/new = $(sum(df.live_at_start_old))/$(sum(df.live_at_start_new))")
-    return df
-end
 
 #=========
 

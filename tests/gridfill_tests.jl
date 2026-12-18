@@ -559,8 +559,8 @@ end
         @test nearest_distance(rand(rng, 10, d), zeros(0, d), sc) == fill(Inf, 10)
         @test_throws ErrorException nearest_distance(rand(rng, 3, d), R, sc; chunk = 0)
 
-        # Peak memory is measured in fresh processes by test_nearest_distance_memory(): @allocated
-        # counts every block, so it is the same for both versions and can't show the peak.
+        # Chunking is for peak memory, which @allocated can't show (it counts every block, so both versions
+        # allocate about the same total); measure it with Sys.maxrss in a fresh process.
     end
 
     @testset "Novelty: spread within the cell without copying other cells' plans" begin
