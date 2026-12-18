@@ -186,10 +186,10 @@ function add_mga_budget!(run::ExplorationRun, extreme_values)
         error("tighten_budget=true is only supported for budget_type == \"Transformed\" (got \"$budget_type\").")
     end
 
+    spec = mga_budget_spec(extreme_values, budget_settings)
     if budget_type == "Transformed"
-        transform_cvar = 1/(extreme_values[1.0]["CVaR"] - extreme_values[0.0]["CVaR"])
-        transform_sys = 1/(extreme_values[0.0]["System Expected"] - extreme_values[1.0]["System Expected"])
-        budget_val_transform = transform_cvar*extreme_values[0.0]["CVaR"] + transform_sys*extreme_values[1.0]["System Expected"] + budget_settings["Budget offset"]
+        transform_sys, transform_cvar = transformed_budget_weights(extreme_values)
+        budget_val_transform = spec["Transformed"]["budget"]
         @info("Budget value for transformed budget constraint: $budget_val_transform")
         budgets, constraint_dict = add_budget_constraint_bendersMP(MP, budget_val_transform, "Transformed", budgets;
                                                                    extreme_values = extreme_values, constraint_dict = constraint_dict)
@@ -203,13 +203,28 @@ function add_mga_budget!(run::ExplorationRun, extreme_values)
             end
         end
     elseif budget_type == "Box"
-        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, extreme_values[1.0]["CVaR"], "CVaR", budgets; constraint_dict = constraint_dict)
-        ev_budget = extreme_values[0.0]["System Expected"]*budget_settings["Budget multiplier"]
-        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, ev_budget, "System_Expected", budgets; constraint_dict = constraint_dict)
-    else
-        error("Unknown budget type: $budget_type")
+        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, spec["CVaR"], "CVaR", budgets; constraint_dict = constraint_dict)
+        budgets, constraint_dict = add_budget_constraint_bendersMP(MP, spec["System_Expected"], "System_Expected", budgets; constraint_dict = constraint_dict)
     end
     return (budgets = budgets, constraint_dict = constraint_dict, levels = levels, cap_schedule = cap_schedule)
+end
+
+# The MGA budget before any tightening or wing cap, as a budget spec (budget type => right-hand side, in
+# the form add_budget_constraint_bendersMP keeps them): the near-optimal set the exploration covers, and
+# the one the coverage measure (stage 4c) is of. Scaled by the anchors' extreme_values (run_anchors!).
+#   Transformed  k_s·(Inv + EV) + k_c·CVaR <= k_c·CVaR(w=0) + k_s·SysEV(w=1) + "Budget offset"
+#   Box          CVaR <= CVaR(w=1) and Inv + EV <= SysEV(w=0)·"Budget multiplier"
+function mga_budget_spec(extreme_values::AbstractDict, budget_settings::AbstractDict)
+    budget_type = budget_settings["Budget type"]
+    if budget_type == "Transformed"
+        k = transformed_budget_weights(extreme_values)
+        δ = k.transform_cvar*extreme_values[0.0]["CVaR"] + k.transform_sys*extreme_values[1.0]["System Expected"] + budget_settings["Budget offset"]
+        return Dict{String,Any}("Transformed" => Dict("budget" => δ, "transform_sys" => k.transform_sys, "transform_cvar" => k.transform_cvar))
+    elseif budget_type == "Box"
+        return Dict{String,Any}("CVaR" => extreme_values[1.0]["CVaR"],
+                                "System_Expected" => extreme_values[0.0]["System Expected"]*budget_settings["Budget multiplier"])
+    end
+    error("Unknown budget type: $budget_type")
 end
 
 # Stage 3. Solves MGA vector `iteration` (of `iterations`), minimizing capacity along `vector`, at
@@ -349,6 +364,86 @@ function run_board_calibration_stage!(run::ExplorationRun)
     return nothing
 end
 
+# Stage 4c. Certified coverage of the near-optimal set (src/model/sampling/coverage.jl,
+# docs/coverage_measure.pdf), off unless "Coverage settings" → "Coverage measure". The set is the MGA
+# budget before tightening (mga_budget_spec); the inner set is the bank's plans that meet it at their true
+# cost, the outer set the master LP with every cut the run made. Writes Coverage_ranges.csv and
+# Coverage_directions.csv next to the Summary and a COVERAGE| block in the log. Guarded like the cut
+# export: a failure here can't affect anything the run has written. Returns the report, or nothing.
+function run_coverage_stage!(run::ExplorationRun, extreme_values, cut_store)
+    cfg = run.settings["Coverage settings"]
+    cfg["Coverage measure"] || return nothing
+    @info("=== Coverage measure")
+    try
+        report = run_coverage(run.bank, coverage_cut_bank(run, cut_store), mga_budget_spec(extreme_values, run.settings["Budget settings"]),
+                              run.inputs, run.settings; anchors = ["Risk_Weight_$w" for w in ANCHOR_RISK_WEIGHTS], cfg = cfg)
+        log_coverage(report)
+        write_coverage_csvs(report, run.summary_folder)
+        return report
+    catch e
+        @error("Coverage measure failed; the run's other results are unaffected", exception = (e, catch_backtrace()))
+        return nothing
+    end
+end
+
+# Stage 3, guided ("Coverage settings" → "Guided directions"; random directions are the default). In
+# rounds: measure coverage (run_coverage, without the capacity ranges, on fresh random test directions
+# each round), stop once WC >= 1 − "Coverage target", else solve the "Directions per round" test
+# directions with the largest relative gap (h_U − h_L)/w_U as MGA vectors, on one master or several.
+# An MGA solve along n whose plan is verified closes the gap along n (note, Proposition 7), so each round
+# goes where the verified plans are furthest from what the cuts allow. Stops after `iterations` vectors
+# at most. Returns the vectors solved.
+function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matrix{Float64}, iterations::Int, n_masters::Int)
+    cfg = run.settings["Coverage settings"]
+    budget_spec = mga_budget_spec(extreme_values, run.settings["Budget settings"])
+    anchors = ["Risk_Weight_$w" for w in ANCHOR_RISK_WEIGHTS]
+    round_cfg = merge(cfg, Dict("Ranges" => false))
+    budget = n_masters > 1 ? nothing : add_mga_budget!(run, extreme_values)
+    vectors = Vector{Float64}[]
+    pass = 0
+    @info("=== Guided MGA: up to $iterations directions, $(cfg["Directions per round"]) per round, until WC >= $(1 - cfg["Coverage target"])")
+    while length(vectors) < iterations
+        pass += 1
+        report = run_coverage(run.bank, coverage_cut_bank(run, Ref(nothing)), budget_spec, run.inputs, run.settings;
+                              anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass))
+        @info(@sprintf("COVERAGE| round %d, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ", pass, length(vectors), report.wc, report.wc_se, report.max_gap))
+        if report.wc >= 1 - cfg["Coverage target"]
+            @info("Guided MGA: coverage target reached after $(length(vectors)) directions")
+            break
+        end
+        new = guided_vectors(report.directions, min(cfg["Directions per round"], iterations - length(vectors)))
+        first = length(vectors) + 1
+        append!(vectors, new)
+        if n_masters > 1
+            run_mga_on_masters!(run, new, extreme_values, anchor_plans, n_masters; first = first, total = iterations)
+        else
+            for (j, vector) in enumerate(new)
+                run_mga_vector!(run, first + j - 1, iterations, vector, budget.levels, budget.budgets, budget.constraint_dict, budget.cap_schedule)
+                finish_mga_vector!(run, first + j - 1, iterations)
+            end
+        end
+    end
+    return vectors
+end
+
+# The MGA vectors of the first k rows of a coverage report's directions (ranked by relative gap). A row's
+# n_* columns are the direction n to maximize; an MGA vector is minimized, so it is −n, rescaled to the
+# length of generate_weights' random vectors (1000 per capacity on average) so the solves see the same
+# objective scale either way.
+function guided_vectors(directions::DataFrame, k::Int)
+    columns = filter(c -> startswith(c, "n_"), names(directions))
+    return [(v = -Vector{Float64}(collect(directions[i, columns])); v .* (1000 * sqrt(length(v)) / norm(v))) for i in 1:min(k, nrow(directions))]
+end
+
+# Every cut of the run as a CutBank ($): GridFill's cut store when it ran (shared, not copied; its
+# solves' βb were freed), else the pool's cuts and the bank's final solves collected into a new table,
+# the same cuts the cut export collects.
+function coverage_cut_bank(run::ExplorationRun, cut_store)
+    cut_store[] === nothing || return table_cut_bank(cut_store[])
+    pool_cuts, _ = pool_optimality_cuts(run.cut_pool, run.MP, run.settings)
+    return table_cut_bank(collect_cut_table(pool_cuts, run.bank, zeros(Int, length(run.bank))))
+end
+
 # Stage 5. Writes the run's cut archive (src/results/Export_cuts.jl). Runs last, and guarded, so a
 # failed export can't affect anything the run has already written.
 function export_run_cuts(run::ExplorationRun, gridfill_picks, cut_store)
@@ -374,14 +469,15 @@ end
 # The full exploration: anchors (stage 1), then with "Capacity exploration" on, the MGA budget
 # (2), the MGA vectors with their budget levels and wing caps (3), GridFill (4), board calibration
 # blends (4b), the Summary and
-# outcome file, and the cut export (5). Returns the MGA vectors, or nothing without exploration.
+# outcome file, the coverage measure (4c) and the cut export (5). Returns the MGA vectors, or nothing without exploration.
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
 function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict,
         results_folder::String, summary_folder::String;
         budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(),
         mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(),
         sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(),
-        cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict())
+        cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict(),
+        coverage_settings::AbstractDict = Dict())
 
     write_scenario_selection(inputs, summary_folder)
     built_with_time_series = writes_scenario_time_series(settings)   # what the subproblems were built to return
@@ -389,7 +485,8 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                                                    "Mapping settings" => mapping_settings, "Run settings" => run_settings,
                                                    "Sampling settings" => sampling_settings, "Cut settings" => cut_settings,
                                                    "Cut export settings" => cut_export_settings,
-                                                   "Outcome export settings" => outcome_export_settings))
+                                                   "Outcome export settings" => outcome_export_settings,
+                                                   "Coverage settings" => coverage_settings))
     budget_settings = settings["Budget settings"]
     sampling_settings = settings["Sampling settings"]
     cap_settings = settings["Cap settings"]
@@ -412,6 +509,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
         @info("Mapping on")
         settings["Per-scenario Summary columns"] = true   # the outcome file holds final solves only, not the Benders iterates mapping records
     end
+    coverage = settings["Coverage settings"]["Coverage measure"]
     sampling_method = sampling_settings["Method"]
     sampling_method in SAMPLING_METHODS || error("Unknown sampling \"Method\" $(sampling_method); use one of $(SAMPLING_METHODS).")
     board_cal = board_calibration_settings(sampling_settings)   # a bad value stops the run now, not after exploration
@@ -428,7 +526,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
               (do_cap_wings ? ", caps at levels $(cap_settings["Cap levels"]) ($(cap_settings["Number of caps"]) per wing)" : "") : ", no MGA") *
           " | sampling $sampling_method" * (sampling_method == "None" ? "" : " ≤ $(sampling_settings["Samples"])") *
           (board_cal === nothing ? "" : " | board calibration $(board_cal.blends)") *
-          " | export cuts $(export_cuts ? "on" : "off")" * (mapping ? " | mapping on" : ""))
+          " | export cuts $(export_cuts ? "on" : "off")" * (coverage ? " | coverage measure" : "") * (mapping ? " | mapping on" : ""))
 
     MP = build_planning_model(inputs, settings; risk_aversion_weight = settings["Risk aversion weight"])
 
@@ -438,7 +536,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     # Results by plan, scenario and zone (src/results/Write_outcomes.jl) are recorded at every final
     # solve and GridFill sample, next to its Summary row; the writer is nothing with "Export outcomes" off.
     run = ExplorationRun(inputs, settings, MP, SPs, run_settings["Eval SPs"], mapping, results_folder, summary_folder, summary_name,
-                         CutPool(settings), FinalSolve[], sampling_method == "GridFill" || export_cuts, capacity_variable_names(inputs),
+                         CutPool(settings), FinalSolve[], sampling_method == "GridFill" || export_cuts || coverage, capacity_variable_names(inputs),
                          outcome_writer(inputs, settings, summary_folder, summary_name; run_id = "$(summary_name) | $(results_folder)"),
                          run_settings["Run log"], [], [], [], [], [], time(), 0, 0, 0.0, 0, myid())
 
@@ -452,9 +550,13 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     end
 
     vector_set = run_settings["Vector set"]
-    vectors = vector_set !== nothing ? vector_set : generate_weights(iterations, length(MP[:x])+length(MP[:x_line]), run_settings["Vector type"], settings)
+    guided = settings["Coverage settings"]["Guided directions"]
+    guided && vector_set !== nothing && error("\"Guided directions\" picks its own directions; it can't be combined with a \"Vector set\".")
+    vectors = vector_set !== nothing || guided ? vector_set : generate_weights(iterations, length(MP[:x])+length(MP[:x_line]), run_settings["Vector type"], settings)
     n_anchor_solves, t_mga = run.n_solves, time()
-    if n_masters > 1
+    if guided
+        vectors = run_guided_mga!(run, extreme_values, anchor_plans, iterations, n_masters)
+    elseif n_masters > 1
         run_mga_on_masters!(run, vectors[1:iterations], extreme_values, anchor_plans, n_masters)
     else
         budgets, constraint_dict, levels, cap_schedule = add_mga_budget!(run, extreme_values)
@@ -463,7 +565,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
             finish_mga_vector!(run, iteration, iterations)
         end
     end
-    @info("=== MGA done: $(run.n_solves - n_anchor_solves) solves of $iterations directions in $(round(time() - t_mga; digits = 1)) s on $n_masters master(s)")
+    @info("=== MGA done: $(run.n_solves - n_anchor_solves) solves of $(length(vectors)) directions in $(round(time() - t_mga; digits = 1)) s on $n_masters master(s)")
     # Off by default; uncomment for a run-level Gaps.csv: write_gaps!(run.gaps, run.run_labels, joinpath(results_folder, "Gaps"))
 
     gridfill_picks = GridFillPick[]
@@ -476,6 +578,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     t_final = @elapsed write_summary!(run)
     @info("Final summary write: $(round(t_final; digits=3)) s; total checkpoint time $(round(run.checkpoint_time; digits=3)) s")
     finish_outcome_file!(run)
+    run_coverage_stage!(run, extreme_values, cut_store)
     export_cuts && export_run_cuts(run, gridfill_picks, cut_store)
     log_done(run)
     return vectors

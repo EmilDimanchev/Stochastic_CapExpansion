@@ -1,0 +1,346 @@
+using Test
+using Distributed
+using Logging
+using LinearAlgebra, Random, Statistics, DataFrames, CSV, JuMP
+
+"""
+Tests of the certified coverage measure (src/model/sampling/coverage.jl, docs/coverage_measure.pdf).
+
+Usage:
+  julia --project=. tests/coverage_tests.jl
+or, from a REPL that already ran include("experiments/MGA_Tests.jl"):
+  test_coverage_units()
+Set COVERAGE_TEST_INTEGRATION = false (before including) to skip the 2-zone run, which takes a few minutes.
+
+The toy model (tests/sampling_toy_helpers.jl): each subproblem's op cost is convex piecewise linear
+in capacity with known pieces (ToyCost), so with every piece as a cut the outer set U is exactly the
+near-optimal set P, and P's support function can be computed with an LP written here from scratch.
+The outer LP itself is built by the real code (build_planning_model on a small inputs Dict), with a
+cost scaling factor of 10, so its units are checked too.
+"""
+
+isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__DIR__, "..", "experiments", "MGA_Tests.jl"))
+include(joinpath(@__DIR__, "sampling_toy_helpers.jl"))   # ToyCost, toy_cost, toy_block_solve
+
+isdefined(Main, :COVERAGE_TEST_INTEGRATION) || (COVERAGE_TEST_INTEGRATION = true)
+
+#---- A toy master --------------------------------------------------------------------------
+
+# R resources and one line in one zone, S equally likely demand scenarios of B blocks each. d = R + 1.
+function cov_toy_inputs(; R = 2, S = 6, B = 2, ub = fill(20.0, R), cinv = fill(1.0, R), line_capex = 0.5, line_max = 20.0)
+    return Dict{String,Any}(
+        "Resources" => ["r$i" for i in 1:R], "Number of generation resources" => R, "Number of storage resources" => 0,
+        "Number of zones" => 1, "Number of lines" => 1, "Resource zone map" => ones(R, 1), "Zone map" => ones(1, 1),
+        "Investment costs" => Float64.(cinv), "CAPEX per MW" => [line_capex], "Max expansion" => [line_max],
+        "Capacity upper bounds" => Float64.(ub), "Capacity lower bounds" => zeros(R),
+        "Demand scenario probabilities" => fill(1 / S, S), "Gas price scenario probabilities" => [1.0], "Weather scenario probabilities" => [1.0],
+        "Set of first periods" => collect(1:B), "Set of last periods" => collect(1:B))
+end
+
+cov_toy_settings(B; scale = 10.0) = Dict{String,Any}("Solver" => "HiGHS", "Risk aversion flag" => true, "CRM flag" => false,
+    "Scaling factor cost" => scale, "Value-at-Risk percent" => 0.2, "Subproblems per scenario" => B, "Seed" => 3)
+
+const COV_CFG = Dict{String,Any}("Budget tolerance" => 1e-9, "Cut subset" => "all", "Directions" => 20, "Ranges" => true, "Bootstrap samples" => 200)
+
+# Every piece of the toy cost as a cut: U = P
+cov_all_pieces(tc::ToyCost, B) = CutBank([tc.a[g, :] for g in axes(tc.a, 1)], [Matrix(tc.c[g, :, :]') for g in axes(tc.a, 1)], B)
+
+# Tangent cuts from solves at the columns of Xs
+function cov_tangent_cuts(tc::ToyCost, p, B, Xs)
+    cb = CutBank(length(p), size(Xs, 1); n_blocks = B)
+    foreach(x -> add_final_solve!(cb, toy_block_solve("t", x, tc, p, B)), eachcol(Xs))
+    return cb
+end
+
+cov_solve(name, x, tc, p, B, inputs) = toy_block_solve(name, x, tc, p, B; inv_cost = investment_cost(x, inputs)[1])
+
+# P's support function from scratch: t_g >= every piece, CVaR by Rockafellar-Uryasev, the Transformed
+# budget, all in the master's units (divided by `scale`), and x >= 1e-5 as in the master.
+function cov_exact_model(tc::ToyCost, inputs, settings, budgets)
+    scale, Ψ = settings["Scaling factor cost"], settings["Value-at-Risk percent"]
+    S, B = length(inputs["Demand scenario probabilities"]), settings["Subproblems per scenario"]
+    p = inputs["Demand scenario probabilities"]
+    cost = vcat(inputs["Investment costs"], inputs["CAPEX per MW"]) ./ scale
+    d = length(cost)
+    m = Model(HiGHS.Optimizer); set_silent(m)
+    @variable(m, 1e-5 <= x[i in 1:d] <= vcat(inputs["Capacity upper bounds"], inputs["Max expansion"])[i])
+    @variable(m, t[1:S*B])
+    @constraint(m, [g in 1:S*B, l in axes(tc.a, 2)], t[g] >= (tc.a[g, l] + dot(tc.c[g, l, :], x)) / scale)
+    @variable(m, ζ); @variable(m, u[1:S] >= 0)
+    θ = [sum(t[s + (b - 1) * S] for b in 1:B) for s in 1:S]
+    @constraint(m, [s in 1:S], u[s] >= θ[s] - ζ)
+    inv, ev, cvar = dot(cost, x), dot(p, θ), ζ + sum(p .* u) / Ψ
+    k = budgets["Transformed"]
+    lhs = k["transform_sys"] * (inv + ev) + k["transform_cvar"] * cvar
+    return m, x, lhs
+end
+
+function cov_exact_support(tc, inputs, settings, budgets, n)
+    m, x, lhs = cov_exact_model(tc, inputs, settings, budgets)
+    @constraint(m, lhs <= budgets["Transformed"]["budget"])
+    @objective(m, Max, dot(n, x))
+    optimize!(m)
+    return objective_value(m)
+end
+
+# A toy with a budget halfway between the cheapest plan and the plan at the middle of the box
+function cov_toy(; seed = 1, R = 2, S = 6, B = 2)
+    rng = Xoshiro(seed)
+    inputs, settings = cov_toy_inputs(; R = R, S = S, B = B), cov_toy_settings(B)
+    d = R + 1
+    tc = toy_cost(rng, S * B, 4, d)
+    p = inputs["Demand scenario probabilities"]
+    budgets = Dict{String,Any}("Transformed" => Dict("budget" => Inf, "transform_sys" => 0.05, "transform_cvar" => 0.03))
+    m, x, lhs = cov_exact_model(tc, inputs, settings, budgets)
+    @objective(m, Min, lhs); optimize!(m)
+    g_min, x_min = objective_value(m), value.(x)
+    g_mid = plan_budget_values(cov_solve("mid", fill(10.0, d), tc, p, B, inputs), budgets, inputs, settings)["Transformed"].lhs
+    budgets["Transformed"]["budget"] = g_min + 0.5 * (g_mid - g_min)
+    return (rng = rng, inputs = inputs, settings = settings, tc = tc, p = p, B = B, d = d, budgets = budgets, x_min = x_min)
+end
+
+# Verified plans: random points of the box with true g <= δ, plus the cheapest plan
+function cov_plans(t; n = 200)
+    solves = [cov_solve("x$i", 20 .* rand(t.rng, t.d), t.tc, t.p, t.B, t.inputs) for i in 1:n]
+    push!(solves, cov_solve("min", t.x_min, t.tc, t.p, t.B, t.inputs))
+    return solves
+end
+
+#---- Tests -------------------------------------------------------------------------------------
+
+@testset "Coverage measure" begin
+    t = cov_toy()
+    pieces = cov_all_pieces(t.tc, t.B)
+    solves = cov_plans(t)
+    V = verified_plans(solves, t.budgets, t.inputs, t.settings)
+    @test 5 <= size(V.X, 2) < length(solves)       # the budget cuts through the box
+    @test all(r.reason == "over budget" && r.excess > 0 for r in V.rejected)
+
+    @testset "CVaR lift: the LP's minimum budget value at fixed x is ĝ(x)" begin
+        loose = Dict{String,Any}("Transformed" => merge(t.budgets["Transformed"], Dict("budget" => 1e6)), "CVaR" => 1e6, "System_Expected" => 1e6)
+        partial = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 3))
+        for x0 in eachcol(20 .* rand(t.rng, t.d, 5)), cuts in (partial, pieces)
+            MP = outer_model(t.inputs, t.settings, cuts, loose)
+            fix.(capacity_variables(MP), x0; force = true)
+            direct = cut_model_budget_values(cuts, x0, t.p, loose, t.inputs, t.settings)
+            for (budget_type, entry) in loose
+                _, params = budget_rhs_params(budget_type, entry)
+                @objective(MP, Min, budget_constraint(budget_type).lhs(MP, params))
+                optimize!(MP)
+                @test objective_value(MP) ≈ direct[budget_type].lhs rtol = 1e-7
+            end
+        end
+        # With every piece as a cut, ĝ is g
+        for fs in solves[1:5]
+            @test cut_model_budget_values(pieces, fs.x, t.p, t.budgets, t.inputs, t.settings)["Transformed"].lhs ≈
+                  plan_budget_values(fs, t.budgets, t.inputs, t.settings)["Transformed"].lhs rtol = 1e-10
+        end
+    end
+
+    @testset "Sandwich: h_L <= h_P <= h_U, and h_U = h_P with every piece" begin
+        partial = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 6))
+        MP_exact, MP_partial = outer_model(t.inputs, t.settings, pieces, t.budgets), outer_model(t.inputs, t.settings, partial, t.budgets)
+        for _ in 1:20
+            n = randn(t.rng, t.d)
+            hP = cov_exact_support(t.tc, t.inputs, t.settings, t.budgets, n)
+            @test support_inner(V.X, n) <= hP + 1e-7
+            @test hP <= support_outer!(MP_partial, n).h + 1e-7
+            @test support_outer!(MP_exact, n).h ≈ hP atol = 1e-6
+        end
+        # Every verified plan is in U: ĝ <= δ, and the LP is feasible with x fixed there
+        @test all(max_budget_excess(cut_model_budget_values(partial, x, t.p, t.budgets, t.inputs, t.settings)) <= 0 for x in eachcol(V.X))
+        MP = outer_model(t.inputs, t.settings, partial, t.budgets)
+        fix.(capacity_variables(MP), V.X[:, 1]; force = true)
+        optimize!(MP)
+        @test termination_status(MP) == MOI.OPTIMAL
+        @test cut_validity_excess(partial, solves) <= 1e-12
+    end
+
+    @testset "Monotonicity in cuts and plans" begin
+        A = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 3))
+        more = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 3))
+        AB = CutBank([vcat(A.a[g], more.a[g]) for g in eachindex(A.a)], [hcat(A.G[g], more.G[g]) for g in eachindex(A.a)], t.B)
+        subset = subset_cuts(pieces, [sort(randperm(t.rng, length(a))[1:2]) for a in pieces.a])
+        MP_A, MP_AB = outer_model(t.inputs, t.settings, A, t.budgets), outer_model(t.inputs, t.settings, AB, t.budgets)
+        MP_all, MP_sub = outer_model(t.inputs, t.settings, pieces, t.budgets), outer_model(t.inputs, t.settings, subset, t.budgets)
+        for _ in 1:15
+            n = randn(t.rng, t.d)
+            @test support_outer!(MP_AB, n).h <= support_outer!(MP_A, n).h + 1e-7
+            @test support_outer!(MP_sub, n).h >= support_outer!(MP_all, n).h - 1e-7
+            @test support_inner(V.X, n) >= support_inner(V.X[:, 1:end÷2], n)
+        end
+    end
+
+    @testset "A budget tolerance measures P(δ + ε) on both sides" begin
+        ε = 0.05
+        δ = t.budgets["Transformed"]["budget"]
+        relaxed = relax_budgets(t.budgets, ε)
+        @test relaxed["Transformed"]["budget"] ≈ δ + ε * max(1, abs(δ))
+        @test t.budgets["Transformed"]["budget"] == δ                      # the spec it came from is unchanged
+        Vr = verified_plans(solves, relaxed, t.inputs, t.settings)
+        @test size(Vr.X, 2) > size(V.X, 2)
+        MP = outer_model(t.inputs, t.settings, cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 4)), relaxed)
+        @test all(support_inner(Vr.X, n) <= support_outer!(MP, n).h + 1e-7 for n in eachcol(randn(t.rng, t.d, 15)))
+    end
+
+    @testset "WC estimator: boxes L = [0, λ]^d in U = [0, 1]^d give WC = λ" begin
+        h_box(side, n) = side * sum(max.(n, 0))
+        for d in (2, 4), λ in (0.3, 0.8)
+            D = randn(t.rng, d, 25)
+            wU = [h_box(1, n) + h_box(1, -n) for n in eachcol(D)]
+            wL = [h_box(λ, n) + h_box(λ, -n) for n in eachcol(D)]
+            wc = width_coverage(wL, wU; rng = Xoshiro(1))
+            @test wc.wc ≈ λ
+            @test wc.se < 1e-12
+        end
+    end
+
+    @testset "An MGA solve closes the gap along its direction" begin
+        MP = outer_model(t.inputs, t.settings, pieces, t.budgets)
+        for _ in 1:5
+            n = randn(t.rng, t.d)
+            top = support_outer!(MP, n)
+            Vn = verified_plans([solves; cov_solve("top", top.x, t.tc, t.p, t.B, t.inputs)], t.budgets, t.inputs, t.settings; tol = 1e-6)
+            @test "top" in Vn.names
+            @test support_outer!(MP, n).h - support_inner(Vn.X, n) <= 1e-6
+        end
+    end
+
+    @testset "Certificates: must-have and must-avoid" begin
+        # Its own names: a testset shares the enclosing testset's locals.
+        # θ = max(200 − 40·x1, 20) in every subproblem, so the budget needs x1 >= 4.3. r2 has an upper bound of 0.
+        inputs = cov_toy_inputs(; R = 2, S = 2, B = 1, ub = [20.0, 0.0])
+        settings = cov_toy_settings(1; scale = 1.0)
+        a, c = repeat([200.0 20.0], 2), zeros(2, 2, 3)
+        c[:, 1, 1] .= -40.0
+        tc = ToyCost(a, c)
+        p = inputs["Demand scenario probabilities"]
+        budgets = Dict{String,Any}("System_Expected" => 30.0)
+        plans = [cov_solve("p$i", x, tc, p, 1, inputs) for (i, x) in enumerate(([4.5, 0.0, 1.0], [6.0, 0.0, 0.0], [5.0, 0.0, 3.0]))]
+        Vc = verified_plans(plans, budgets, inputs, settings)
+        @test length(Vc.names) == 3
+        MP = outer_model(inputs, settings, cov_all_pieces(tc, 1), budgets)
+        report = coverage_report(MP, Vc.X, [1.0, 0.0, 1.0]; names = capacity_variable_names(inputs), fixed = [false, true, false],
+                                 n_directions = 5, bootstrap = 50)
+        label(name) = only(report.ranges[report.ranges.Name .== name, :Label])
+        @test label("r1") == "must-have"
+        @test only(report.ranges[report.ranges.Name .== "r1", :outer_min]) ≈ 170 / 39 atol = 1e-5   # x1 + 200 − 40 x1 <= 30 (the line at its 1e-5 floor adds ~1e-7)
+        @test label("r2") == "must-avoid"
+        @test label("Line 1") == "open"
+        @test all(report.ranges.inner_min .>= report.ranges.outer_min .- 1e-7)
+        @test all(report.ranges.inner_max .<= report.ranges.outer_max .+ 1e-7)
+        @test range_label(1.0, 2.0, 0.0, 3.0) == "undetermined"
+        @test range_label(0.0, 0.0, 0.0, 3.0) == "untried"
+    end
+
+    @testset "Guided MGA vectors are −n at the random vectors' scale" begin
+        directions = DataFrame(Rank = 1:2, relative_gap = [0.5, 0.2], n_a = [1.0, 0.0], n_b = [0.0, -2.0])
+        v = guided_vectors(directions, 3)
+        @test length(v) == 2
+        @test v[1] ≈ [-1000 * sqrt(2), 0.0]
+        @test v[2] ≈ [0.0, 1000 * sqrt(2)]
+    end
+
+    @testset "The report on the toy" begin
+        MP = outer_model(t.inputs, t.settings, cov_tangent_cuts(t.tc, t.p, t.B, V.X), t.budgets)
+        σ = anchor_spread(V.X)
+        report = coverage_report(MP, V.X, σ; names = capacity_variable_names(t.inputs), n_directions = 30, bootstrap = 200)
+        @test 0 < report.wc <= 1
+        @test report.wc_se > 0
+        @test all(report.directions.h_inner .<= report.directions.h_outer .+ 1e-7)
+        @test issorted(report.directions.relative_gap; rev = true)
+        @test report.max_gap ≈ maximum(report.directions.gap)
+        @test nrow(report.directions) == 60 && nrow(report.ranges) == t.d
+        # Widths are in units of σ: scaling a capacity's spread scales nothing else
+        @test all(report.directions.width_outer .> 0)
+    end
+end
+
+#---- Integration: a short 2-zone run with the coverage measure on --------------------------------
+
+if COVERAGE_TEST_INTEGRATION
+    @testset "Coverage on a short 2-zone run" begin
+        folder = joinpath(@__DIR__, "..", "inputs", "Inputs_2z_7tech")
+        settings = load_settings(folder)
+        settings["Parallel flag"] = false
+        settings["Convergence tolerance"] = 1e-3
+        settings["Scenarios"]["Gas"]["Count"] = 1
+        settings["Scenarios"]["Weather"]["Count"] = 2
+        settings["Scenarios"]["Demand"]["Count"] = 2
+        inputs = load_input_data(folder, settings)
+        SPs = build_all_subproblems(inputs, settings)
+        out = mktempdir()
+        summary_folder = mkpath(joinpath(out, "Summary"))
+        log_path = joinpath(out, "run.log")
+        t_run = @elapsed open(log_path, "w") do io
+            with_logger(ConsoleLogger(io)) do
+                run_stochastic_exploration_risk_pareto(SPs, inputs, settings, joinpath(out, "Pareto"), summary_folder;
+                    budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => false),
+                    run_settings = Dict("Summary name" => "cov", "MGA vectors" => 4),
+                    cut_export_settings = Dict("Export cuts" => true, "Save raw copy" => false),
+                    coverage_settings = Dict("Coverage measure" => true, "Directions" => 30))
+            end
+        end
+        log = read(log_path, String)
+        println("  2-zone run: $(round(t_run; digits = 1)) s")
+        foreach(m -> println("  ", m.match), eachmatch(r"COVERAGE\|[^\n]*", log))
+        @test occursin("COVERAGE| WC", log)
+        @test !occursin("is outside U", log)
+        @test !occursin("Coverage measure failed", log)
+
+        ranges = CSV.read(joinpath(summary_folder, "Coverage_ranges.csv"), DataFrame)
+        directions = CSV.read(joinpath(summary_folder, "Coverage_directions.csv"), DataFrame)
+        @test nrow(directions) == 60
+        @test all(directions.h_inner .<= directions.h_outer .+ 1e-6)
+        @test all(ranges.inner_min .>= ranges.outer_min .- 1e-4)
+        @test all(ranges.inner_max .<= ranges.outer_max .+ 1e-4)
+
+        # The same measure offline, from the cut archive (pruned, maybe Float32) and the outcome file.
+        # Pruning only removes cuts, so U can only grow: outer ranges at least as wide, WC at most the run's.
+        offline = coverage_from_files(folder, joinpath(summary_folder, "cut_archive_cov.h5"); settings = settings,
+                                      outcomes_path = joinpath(summary_folder, "outcomes_cov.h5"), output_folder = mkpath(joinpath(out, "offline")),
+                                      coverage_settings = Dict("Directions" => 30))
+        @test isempty(offline.outside)
+        @test all(offline.directions.h_inner .<= offline.directions.h_outer .+ 1e-6)
+        live_ranges = Dict(r.Name => r for r in eachrow(ranges))
+        for r in eachrow(offline.ranges)
+            @test r.outer_max >= live_ranges[r.Name].outer_max - 1e-3
+            @test r.outer_min <= live_ranges[r.Name].outer_min + 1e-3
+        end
+        println("  offline: WC $(round(offline.wc; digits = 4)) ± $(round(offline.wc_se; digits = 4)), largest gap $(round(offline.max_gap; digits = 3)) σ, " *
+                "cut excess at plans $(offline.cut_validity), $(offline.n_cuts) cuts, mean LP $(round(mean(offline.lp_times); digits = 4)) s")
+        show(stdout, MIME("text/plain"), ranges; allrows = true, allcols = true); println()
+        # The extreme anchors sit exactly on the Transformed budget: rounding must not drop them
+        @test all(w -> "Risk_Weight_$w" in offline.verified.names, (0.0, 1.0))
+        # With the Benders tolerance as ε, the final MGA iterates count, for P(δ + ε)
+        relaxed = coverage_from_files(folder, joinpath(summary_folder, "cut_archive_cov.h5"); settings = settings,
+                                      outcomes_path = joinpath(summary_folder, "outcomes_cov.h5"), output_folder = mkpath(joinpath(out, "relaxed")),
+                                      coverage_settings = Dict("Directions" => 30, "Budget tolerance" => settings["Budget convergence tolerance"]))
+        println("  with ε = $(settings["Budget convergence tolerance"]): WC $(round(relaxed.wc; digits = 4)) ± $(round(relaxed.wc_se; digits = 4)), " *
+                "largest gap $(round(relaxed.max_gap; digits = 3)) σ, $(size(relaxed.verified.X, 2)) verified")
+        @test size(relaxed.verified.X, 2) > size(offline.verified.X, 2)
+        @test isempty(relaxed.outside)
+        show(stdout, MIME("text/plain"), relaxed.ranges; allrows = true, allcols = true); println()
+        @test mean(offline.lp_times) < 5
+
+        # Guided directions: rounds of 2 directions, then a coverage measurement, until 4 are solved
+        guided_log = joinpath(out, "guided.log")
+        guided_summary = mkpath(joinpath(out, "SummaryGuided"))
+        open(guided_log, "w") do io
+            with_logger(ConsoleLogger(io)) do
+                run_stochastic_exploration_risk_pareto(SPs, inputs, settings, joinpath(out, "PG"), guided_summary;
+                    budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => false),
+                    run_settings = Dict("Summary name" => "guided", "MGA vectors" => 4),
+                    coverage_settings = Dict("Coverage measure" => true, "Guided directions" => true, "Directions per round" => 2,
+                                             "Coverage target" => 0.0, "Directions" => 20))
+            end
+        end
+        glog = read(guided_log, String)
+        rounds = [m.match for m in eachmatch(r"COVERAGE\| round[^\n]*", glog)]
+        foreach(r -> println("  ", r), rounds)
+        @test length(rounds) == 2
+        summary = CSV.read(joinpath(guided_summary, "Summary_guided.csv"), DataFrame)
+        @test all(i -> any(==("Random_$i"), string.(summary.Index)), 1:4)
+        @test occursin("COVERAGE| WC", glog)
+    end
+end

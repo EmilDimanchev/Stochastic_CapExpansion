@@ -28,6 +28,7 @@ module Stochastic_CapExpansion
         "model/sampling/gridfill_evaluate.jl",
         "model/sampling/gridfill_sampler.jl",
         "model/sampling/board_calibration.jl",
+        "model/sampling/coverage.jl",          # after gridfill_bounds.jl (CutBank) and gradient_bank.jl (FinalSolve)
         "results/Export_cuts.jl",
         "results/Memory_log.jl",
         "results/Run_log.jl",

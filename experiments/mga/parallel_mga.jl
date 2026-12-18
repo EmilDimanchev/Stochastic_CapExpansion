@@ -62,22 +62,25 @@ function sort_mga_records!(run::ExplorationRun, n_before::Int, directions::Vecto
 end
 
 # Stage 3 on n_masters master processes: solves every direction in `vectors`, as the one-master loop does.
-# anchor_plans: capacities of the anchor solves, one column each, for grouping the directions.
-function run_mga_on_masters!(run::ExplorationRun, vectors, extreme_values, anchor_plans::Matrix{Float64}, n_masters::Int)
+# anchor_plans: capacities of the anchor solves, one column each, for grouping the directions. The
+# directions are numbered first, first + 1, ... of `total` (guided MGA calls this once per round).
+function run_mga_on_masters!(run::ExplorationRun, vectors, extreme_values, anchor_plans::Matrix{Float64}, n_masters::Int;
+                             first::Int = 1, total::Int = first + length(vectors) - 1)
     run.Eval_SPs === nothing || error("\"MGA masters\" > 1 doesn't support \"Eval SPs\".")
     iterations, n_before = length(vectors), length(run.run_labels)
     spread = vec(maximum(anchor_plans; dims = 2) .- minimum(anchor_plans; dims = 2))
     queues = direction_queues(vectors, spread, n_masters)
-    @info("=== MGA: $iterations directions on $n_masters masters, " * join(("M$m: $(join(q, " "))" for (m, q) in enumerate(queues)), "; "))
+    number(i) = first + i - 1     # the direction number of vectors[i]
+    @info("=== MGA: $iterations directions on $n_masters masters, " * join(("M$m: $(join(number.(q), " "))" for (m, q) in enumerate(queues)), "; "))
 
     # A "Run log" vector would be copied to the masters; its entries are added on this process
     settings = merge_settings_profile(run.settings, Dict("Run settings" => Dict("Run log" => nothing)))
     MGA_STAGE[] = stage = MGAStage(run, Int[], ReentrantLock())
     try
-        run_jobs_on_masters!(run_mga_job!, [(i, iterations, vectors[i]) for i in 1:iterations], queues, run.cut_pool, run.MP, run.SPs, run.inputs, settings;
+        run_jobs_on_masters!(run_mga_job!, [(number(i), total, vectors[i]) for i in 1:iterations], queues, run.cut_pool, run.MP, run.SPs, run.inputs, settings;
                              make_context = make_mga_context, context_args = (extreme_values,),
                              files = joinpath.(@__DIR__, ["budget_schedules.jl", "risk_pareto.jl", "parallel_mga.jl"]),
-                             on_finished = i -> lock(() -> finish_mga_vector!(run, i, iterations), stage.lock))
+                             on_finished = i -> lock(() -> finish_mga_vector!(run, number(i), total), stage.lock))
     finally
         MGA_STAGE[] = nothing
     end
