@@ -284,7 +284,7 @@ if COVERAGE_TEST_INTEGRATION
         log = read(log_path, String)
         println("  2-zone run: $(round(t_run; digits = 1)) s")
         foreach(m -> println("  ", m.match), eachmatch(r"COVERAGE\|[^\n]*", log))
-        @test occursin("COVERAGE| WC", log)
+        @test occursin("COVERAGE| budget", log)
         @test !occursin("is outside U", log)
         @test !occursin("Coverage measure failed", log)
 
@@ -310,17 +310,19 @@ if COVERAGE_TEST_INTEGRATION
         println("  offline: WC $(round(offline.wc; digits = 4)) ± $(round(offline.wc_se; digits = 4)), largest gap $(round(offline.max_gap; digits = 3)) σ, " *
                 "cut excess at plans $(offline.cut_validity), $(offline.n_cuts) cuts, mean LP $(round(mean(offline.lp_times); digits = 4)) s")
         show(stdout, MIME("text/plain"), ranges; allrows = true, allcols = true); println()
-        # The extreme anchors sit exactly on the Transformed budget: rounding must not drop them
-        @test all(w -> "Risk_Weight_$w" in offline.verified.names, (0.0, 1.0))
-        # With the Benders tolerance as ε, the final MGA iterates count, for P(δ + ε)
-        relaxed = coverage_from_files(folder, joinpath(summary_folder, "cut_archive_cov.h5"); settings = settings,
-                                      outcomes_path = joinpath(summary_folder, "outcomes_cov.h5"), output_folder = mkpath(joinpath(out, "relaxed")),
-                                      coverage_settings = Dict("Directions" => 30, "Budget tolerance" => settings["Budget convergence tolerance"]))
-        println("  with ε = $(settings["Budget convergence tolerance"]): WC $(round(relaxed.wc; digits = 4)) ± $(round(relaxed.wc_se; digits = 4)), " *
-                "largest gap $(round(relaxed.max_gap; digits = 3)) σ, $(size(relaxed.verified.X, 2)) verified")
-        @test size(relaxed.verified.X, 2) > size(offline.verified.X, 2)
-        @test isempty(relaxed.outside)
-        show(stdout, MIME("text/plain"), relaxed.ranges; allrows = true, allcols = true); println()
+        # By default ε is the MGA solves' own tolerance, so every plan they accepted is verified
+        @test offline.ε == max(settings["Budget convergence tolerance"], settings["Convergence tolerance"])
+        @test all(i -> "Random_$i" in offline.verified.names, 1:4)
+        @test isempty(offline.verified.rejected)
+        # ε = 0: P(δ) itself. The MGA plans over δ drop out; the extreme anchors, exactly on δ, stay despite rounding
+        strict = coverage_from_files(folder, joinpath(summary_folder, "cut_archive_cov.h5"); settings = settings,
+                                     outcomes_path = joinpath(summary_folder, "outcomes_cov.h5"), output_folder = mkpath(joinpath(out, "strict")),
+                                     coverage_settings = Dict("Directions" => 30, "Budget tolerance" => 0.0))
+        println("  with ε = 0: WC $(round(strict.wc; digits = 4)) ± $(round(strict.wc_se; digits = 4)), " *
+                "largest gap $(round(strict.max_gap; digits = 3)) σ, $(size(strict.verified.X, 2)) verified")
+        @test size(strict.verified.X, 2) < size(offline.verified.X, 2)
+        @test all(w -> "Risk_Weight_$w" in strict.verified.names, (0.0, 1.0))
+        @test isempty(strict.outside)
         @test mean(offline.lp_times) < 5
 
         # Guided directions: rounds of 2 directions, then a coverage measurement, until 4 are solved
@@ -341,6 +343,6 @@ if COVERAGE_TEST_INTEGRATION
         @test length(rounds) == 2
         summary = CSV.read(joinpath(guided_summary, "Summary_guided.csv"), DataFrame)
         @test all(i -> any(==("Random_$i"), string.(summary.Index)), 1:4)
-        @test occursin("COVERAGE| WC", glog)
+        @test occursin("COVERAGE| budget", glog)
     end
 end

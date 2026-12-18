@@ -113,6 +113,12 @@ function relax_budgets(budgets::AbstractDict, tol::Real)
                             for (budget_type, entry) in budgets)
 end
 
+# ε of relax_budgets: "Budget tolerance", or with null the tolerance an MGA solve accepts its plan at
+# (budgets_met: (cost − δ)/|δ| within the larger of "Budget convergence tolerance" and "Convergence
+# tolerance"). Every plan the MGA accepted as meeting its budget is then in the inner set.
+coverage_budget_tolerance(cfg::AbstractDict, settings::AbstractDict) =
+    something(cfg["Budget tolerance"], max(settings["Budget convergence tolerance"], settings["Convergence tolerance"]))
+
 # Largest excess of any budget value over its right-hand side, each relative to max(1, |rhs|)
 max_budget_excess(budget_values::AbstractDict) = maximum((v.lhs - v.rhs) / max(1.0, abs(v.rhs)) for v in values(budget_values))
 
@@ -365,13 +371,15 @@ end
 The whole measure for a finished exploration: verified plans from `solves` (FinalSolves with their
 own θ), the outer LP from `cuts` (a CutBank in \$) and `budgets` (a budget spec), directions scaled by the
 anchor plans (the solves named in `anchors`). `cfg` is the "Coverage settings" block; with a "Budget
-tolerance" ε > 0 the set measured is P(δ + ε) (relax_budgets), on both sides. Returns the
+tolerance" ε > 0 the set measured is P(δ + ε) (relax_budgets), on both sides (coverage_budget_tolerance
+gives ε, by default the MGA solves' own). Returns the
 report, extended with the verified and rejected plans, the plans found outside U (should be none),
 the cut validity excess at the solved plans, and the build time.
 """
 function run_coverage(solves::AbstractVector, cuts::CutBank, budgets::AbstractDict, inputs::Dict, settings::Dict;
                       anchors::AbstractVector{<:AbstractString}, cfg::AbstractDict, rng::AbstractRNG = Xoshiro(something(settings["Seed"], 0)))
-    budgets = relax_budgets(budgets, cfg["Budget tolerance"])     # P(δ + ε): both sides use the same budget
+    ε = coverage_budget_tolerance(cfg, settings)
+    budgets = relax_budgets(budgets, ε)     # P(δ + ε): both sides use the same budget
     verified = verified_plans(solves, budgets, inputs, settings)
     anchor_x = [fs.x for fs in solves if fs.name in anchors]
     isempty(anchor_x) && error("run_coverage: none of the anchors $(anchors) is among the solves.")
@@ -398,7 +406,7 @@ function run_coverage(solves::AbstractVector, cuts::CutBank, budgets::AbstractDi
                              n_directions = cfg["Directions"], ranges = cfg["Ranges"], bootstrap = cfg["Bootstrap samples"],
                              rng = rng)
     return merge(report, (verified = verified, outside = outside, cut_validity = validity, n_cuts = n_cuts(cuts),
-                          build_time = t_build, σ = σ, budgets = budgets))
+                          build_time = t_build, σ = σ, budgets = budgets, ε = ε))
 end
 
 # Coverage_ranges.csv and Coverage_directions.csv in `folder`
@@ -413,8 +421,8 @@ end
 # plan outside U, and the label counts
 function log_coverage(report)
     t = report.lp_times
-    @info(@sprintf("COVERAGE| WC %.4f ± %.4f over %d directions | largest sampled gap %.3f σ (a lower estimate of the Hausdorff distance) | %d verified plans, %d left out | %d cuts | outer LP: build %.2f s, %d solves, mean %.3f s, max %.3f s | cut excess at plans %.2e",
-                   report.wc, report.wc_se, report.n_directions, report.max_gap, size(report.verified.X, 2), length(report.verified.rejected),
+    @info(@sprintf("COVERAGE| budget δ + %.1e·|δ| | WC %.4f ± %.4f over %d directions | largest sampled gap %.3f σ (a lower estimate of the Hausdorff distance) | %d verified plans, %d left out | %d cuts | outer LP: build %.2f s, %d solves, mean %.3f s, max %.3f s | cut excess at plans %.2e",
+                   report.ε, report.wc, report.wc_se, report.n_directions, report.max_gap, size(report.verified.X, 2), length(report.verified.rejected),
                    report.n_cuts, report.build_time, length(t), mean(t), maximum(t), report.cut_validity))
     for r in report.verified.rejected
         @info(@sprintf("COVERAGE| left out of L: %s (%s%s)", r.name, r.reason, isnan(r.excess) ? "" : @sprintf(", by %.2e of the budget", r.excess)))

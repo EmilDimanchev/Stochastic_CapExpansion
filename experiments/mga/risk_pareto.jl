@@ -471,13 +471,15 @@ end
 # blends (4b), the Summary and
 # outcome file, the coverage measure (4c) and the cut export (5). Returns the MGA vectors, or nothing without exploration.
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
+# anchor_weights: the anchors' risk weights, in solve order (ANCHOR_RISK_WEIGHTS; a shorter list for quick
+# tests). They must include 0.0 and 1.0, which scale the budget.
 function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict,
         results_folder::String, summary_folder::String;
         budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(),
         mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(),
         sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(),
         cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict(),
-        coverage_settings::AbstractDict = Dict())
+        coverage_settings::AbstractDict = Dict(), anchor_weights = ANCHOR_RISK_WEIGHTS)
 
     write_scenario_selection(inputs, summary_folder)
     built_with_time_series = writes_scenario_time_series(settings)   # what the subproblems were built to return
@@ -520,7 +522,8 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     settings["Risk aversion flag"] = true
 
     @info(run_header(settings, inputs))
-    @info("RUN| Summary \"$summary_name\" | $(length(ANCHOR_RISK_WEIGHTS)) anchors" *
+    all(w -> w in anchor_weights, (0.0, 1.0)) || error("anchor_weights must include 0.0 and 1.0: they scale the MGA budget.")
+    @info("RUN| Summary \"$summary_name\" | $(length(anchor_weights)) anchors" *
           (run_settings["Capacity exploration"] ? ", $iterations MGA vectors ($(run_settings["Vector type"]))$(n_masters > 1 ? " on $n_masters masters" : "") | $budget_type budget" *
               (tighten_budget ? ", tightening step $(budget_settings["Tighten step size"])" : "") *
               (do_cap_wings ? ", caps at levels $(cap_settings["Cap levels"]) ($(cap_settings["Number of caps"]) per wing)" : "") : ", no MGA") *
@@ -540,7 +543,7 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                          outcome_writer(inputs, settings, summary_folder, summary_name; run_id = "$(summary_name) | $(results_folder)"),
                          run_settings["Run log"], [], [], [], [], [], time(), 0, 0, 0.0, 0, myid())
 
-    extreme_values, anchor_plans = run_anchors!(run, ANCHOR_RISK_WEIGHTS)
+    extreme_values, anchor_plans = run_anchors!(run, anchor_weights)
 
     export_cuts && !run_settings["Capacity exploration"] && @warn("Export cuts is on but Capacity exploration is off, so no cut archive will be written.")
     if !run_settings["Capacity exploration"]
