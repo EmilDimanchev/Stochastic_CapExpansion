@@ -318,6 +318,23 @@ function group_cut_values(cb::CutBank, X::AbstractMatrix)
     return l
 end
 
+# Each group's best cut at the single point x: (index, value) per group, (0, −Inf) for a group without
+# cuts. The one-point case of group_cut_values plus active_cut_indices in one matrix-vector product per
+# group: with X a d × 1 matrix those go through the matrix-matrix path and take ~3× as long, and asking
+# for the index separately repeats the product (tests/coverage_tests.jl, "best cuts at one point").
+function group_best_cuts(cb::CutBank, x::AbstractVector)
+    best = Vector{Tuple{Int, Float64}}(undef, length(cb.a))
+    for g in eachindex(cb.a)
+        if isempty(cb.a[g])
+            best[g] = (0, -Inf)
+        else
+            v, j = findmax(cb.a[g] .+ cb.G[g]' * x)
+            best[g] = (j, v)
+        end
+    end
+    return best
+end
+
 # Per-scenario floor at each column of X: S × m, the sum over a scenario's blocks of each block's
 # best cut. −Inf where any block of the scenario has no cut. at_least: a floor on each block's value
 # before the sum (0 for the master's cut model, where alpha >= 0; see coverage.jl).

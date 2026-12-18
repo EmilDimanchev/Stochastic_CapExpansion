@@ -296,6 +296,15 @@ end
         @test all(report.directions.width_outer .> 0)
     end
 
+    @testset "Best cuts at one point agree with the matrix helpers" begin
+        cb = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 30))
+        push!(cb.a, Float64[]); push!(cb.G, zeros(t.d, 0))     # a group without cuts
+        x = 20 .* rand(t.rng, t.d)
+        best = group_best_cuts(cb, x)
+        @test [v for (_, v) in best] ≈ vec(group_cut_values(cb, reshape(x, :, 1)))
+        @test all(isempty(cb.a[g]) ? j == 0 : j in active_cut_indices(cb.a[g], cb.G[g], reshape(x, :, 1)) for (g, (j, _)) in enumerate(best))
+    end
+
     @testset "Lazy cuts give the support values of the LP with every cut" begin
         # Tangent cuts from many solves, so most of the bank is never needed and separation has work to do
         many = cov_tangent_cuts(t.tc, t.p, t.B, 20 .* rand(t.rng, t.d, 60))

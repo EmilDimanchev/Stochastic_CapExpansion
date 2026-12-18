@@ -286,16 +286,13 @@ end
 # The cuts violated at the LP's solution: per group, its best cut at x when that cut is above alpha[g]
 # by more than tol·max(1, |value|) (scaled units, like separate!'s test) and not in the LP already. A cut
 # already in the LP can look violated by the solver's own feasibility tolerance; it is never added twice.
-# Each group's best value comes from group_cut_values (−Inf without cuts, never violated); which cut it
-# is, from active_cut_indices, only for the groups found violated.
+# One pass over the bank per round (group_best_cuts).
 function violated_cuts(lp::CoverageLP, x::AbstractVector, alpha::AbstractVector)
-    X = reshape(x, :, 1)
-    values = vec(group_cut_values(lp.cuts, X)) ./ lp.scale
     picks = [Int[] for _ in lp.cuts.a]
-    for g in eachindex(values)
-        values[g] - alpha[g] > lp.tol * max(1.0, abs(values[g])) || continue
-        j = only(active_cut_indices(lp.cuts.a[g], lp.cuts.G[g], X))
-        lp.in_model[g][j] || push!(picks[g], j)
+    for (g, (j, v)) in enumerate(group_best_cuts(lp.cuts, x))
+        j == 0 && continue
+        value = v / lp.scale
+        value - alpha[g] > lp.tol * max(1.0, abs(value)) && !lp.in_model[g][j] && push!(picks[g], j)
     end
     return picks
 end
@@ -307,7 +304,7 @@ end
 # max_rounds with cuts still violated, so the bound may be loose there.
 function support_outer!(lp::CoverageLP, n::AbstractVector; seed = nothing)
     t = 0.0
-    added = seed === nothing ? 0 : add_cuts!(lp, pruned_cut_indices(lp.cuts, reshape(seed, :, 1)))    # each group's best cut at the seed
+    added = seed === nothing ? 0 : add_cuts!(lp, [j == 0 ? Int[] : [j] for (j, _) in group_best_cuts(lp.cuts, seed)])    # each group's best cut at the seed
     @objective(lp.MP, Max, sum(n[i] * lp.x[i] for i in eachindex(n) if n[i] != 0; init = AffExpr(0.0)))
     rounds, capped = 0, false
     local h, xv
