@@ -147,7 +147,7 @@ Outcome export settings: # results by plan, scenario and zone, see src/results/W
 
 Coverage settings: # certified coverage of the near-optimal set after exploration, see src/model/sampling/coverage.jl and docs/coverage_measure.pdf
   Coverage measure: false # true: after GridFill, write Summary/Coverage_ranges.csv and Coverage_directions.csv and a COVERAGE| block in the log
-  Directions: 50 # random test directions in scaled capacity space, two outer LPs each (n and -n)
+  Directions: 50 # random test directions in scaled capacity space, two outer LPs each (n and -n): the held-out set (its own random stream; the final measure and the guided trend use it) and each guided round's candidates
   Ranges: true # also the inner and outer range of every capacity and every technology total, two outer LPs each
   Budget tolerance: null # ε: measure the near-optimal set at budget δ + ε·max(1, |δ|), on both sides. null: the tolerance the MGA solves accept their plans at (the larger of Budget convergence tolerance and Convergence tolerance), so every accepted MGA plan is in the inner set. 0: P(δ) itself, without the MGA plans over δ by their Benders gap
   Cut subset: "all" # "all": every cut of the run. "active": only cuts that are some subproblem's best at a solved plan (smaller LP, looser outer set, still valid)
@@ -157,6 +157,7 @@ Coverage settings: # certified coverage of the near-optimal set after exploratio
   Guided directions: false # true: MGA directions are chosen in rounds, the test directions with the largest gap between the verified plans and the cut model, instead of random ones ("Vector type"). "MGA vectors" stays the most to solve
   Directions per round: 4 # guided: MGA directions solved between coverage measurements (with several "MGA masters", at least their number keeps them all busy)
   Coverage target: 0.05 # guided: stop once WC >= 1 - this
+  Evaluation every: 10 # guided: also measure WC on the held-out directions after every this many MGA directions (and at the start and end), for a low-noise trend in Summary/Coverage_trend.csv. 0: only in the final measure
   Max pick similarity: 0.8 # guided: skip a candidate whose outer-LP plan points the same way as an earlier pick's (cosine above this, seen from the verified plans' centre in scaled coordinates), unless too few candidates are left
 
 Cut export settings: # pruned cut archive for the Grid Options Explorer, see src/results/Export_cuts.jl

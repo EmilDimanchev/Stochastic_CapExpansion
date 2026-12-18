@@ -443,6 +443,12 @@ if COVERAGE_TEST_INTEGRATION
         rounds = [m.match for m in eachmatch(r"COVERAGE\| round[^\n]*", glog)]
         foreach(r -> println("  ", r), rounds)
         @test length(rounds) == 2
+        # The trend: candidates at each round (0 and 2 solved), held-out at the start and the end (Evaluation every 10)
+        trend = CSV.read(joinpath(guided_summary, "Coverage_trend.csv"), DataFrame)
+        foreach(r -> println("  trend: $(r.Set) after $(r.Directions_solved): WC $(round(r.WC; digits = 4)) ± $(round(r.WC_se; digits = 4))"), eachrow(trend))
+        @test trend[trend.Set .== "candidates", :Directions_solved] == [0, 2]
+        @test trend[trend.Set .== "held-out", :Directions_solved] == [0, 4]
+        @test all(0 .< trend.WC .<= 1)
         summary = CSV.read(joinpath(guided_summary, "Summary_guided.csv"), DataFrame)
         @test all(i -> any(==("Random_$i"), string.(summary.Index)), 1:4)
         @test occursin("COVERAGE| budget", glog)
