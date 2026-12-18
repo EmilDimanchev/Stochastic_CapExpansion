@@ -446,8 +446,11 @@ cosine above `max_similarity`. Orthogonal directions can still share one vertex 
 aimed at the same vertex mostly find the same plan. When fewer than k candidates pass, the skipped ones
 fill the rest in rank order. `report`: a run_coverage report (directions, outer_x, n_directions, σ,
 verified).
+
+Returns (rows, skipped, filled): the rows picked, how many higher-ranked candidates were skipped as too
+similar on the way, and how many of those then filled the round.
 """
-function guided_picks(report, k::Integer; max_similarity::Real = 0.8)
+function guided_picks(report, k::Integer; max_similarity::Real = 0.6)
     N, σ = report.n_directions, report.σ
     centre = vec(mean(report.verified.X; dims = 2))
     scaled(x) = [σ[r] > 0 ? (x[r] - centre[r]) / σ[r] : 0.0 for r in eachindex(σ)]
@@ -464,8 +467,9 @@ function guided_picks(report, k::Integer; max_similarity::Real = 0.8)
             push!(aims, aim)
         end
     end
-    append!(picks, skipped[1:min(length(skipped), k - length(picks))])
-    return picks
+    filled = min(length(skipped), k - length(picks))
+    append!(picks, skipped[1:filled])
+    return (rows = picks, skipped = length(skipped), filled = filled)
 end
 
 # WC = Σ w_L / Σ w_U over the sampled directions, and its bootstrap standard error: the spread of

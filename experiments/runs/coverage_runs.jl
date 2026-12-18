@@ -3,7 +3,7 @@ import HDF5
 
 #============================
 
-Coverage measure from a finished run's files (src/model/sampling/coverage.jl, docs/coverage_measure.pdf)
+Coverage measure from a finished run's files (src/model/master/coverage.jl, docs/coverage_measure.pdf)
 
 The same measure run_stochastic_exploration_risk_pareto computes with "Coverage measure" on, but from
 what a run left on disk, with no model and no subproblem solves. It needs the run's inputs folder and

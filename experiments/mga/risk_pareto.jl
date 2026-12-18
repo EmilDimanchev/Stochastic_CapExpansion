@@ -364,7 +364,7 @@ function run_board_calibration_stage!(run::ExplorationRun)
     return nothing
 end
 
-# Stage 4c. Certified coverage of the near-optimal set (src/model/sampling/coverage.jl,
+# Stage 4c. Certified coverage of the near-optimal set (src/model/master/coverage.jl,
 # docs/coverage_measure.pdf), off unless "Coverage settings" → "Coverage measure". The set is the MGA
 # budget before tightening (mga_budget_spec); the inner set is the bank's plans that meet it at their true
 # cost, the outer set the master LP with every cut the run made. Writes Coverage_ranges.csv and
@@ -450,14 +450,18 @@ function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matr
         report = run_coverage(run.bank, coverage_cut_bank(run, Ref(nothing)), budget_spec, run.inputs, run.settings;
                               anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass),
                               directions = pool[:, (pass - 1) * N + 1 : pass * N], coverage_workers(run)...)
-        @info(@sprintf("COVERAGE| round %d, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ", pass, length(vectors), report.wc, report.wc_se, report.max_gap))
+        done = report.wc >= 1 - cfg["Coverage target"]
+        # Picked before logging (cheap), so the round's line can say how many candidates were too similar
+        picks = guided_picks(report, min(per_round, iterations - length(vectors)); max_similarity = cfg["Max pick similarity"])
+        @info(@sprintf("COVERAGE| round %d, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ%s", pass, length(vectors), report.wc, report.wc_se, report.max_gap,
+                       done ? "" : @sprintf(" | picks: ranks [%s] | %d skipped as too similar (cos > %.2f), %d of those used to fill",
+                                            join(picks.rows, ", "), picks.skipped, cfg["Max pick similarity"], picks.filled)))
         record_coverage_trend!(trend, run, length(vectors), "candidates", report)
-        if report.wc >= 1 - cfg["Coverage target"]
+        if done
             @info("Guided MGA: coverage target reached after $(length(vectors)) directions")
             break
         end
-        rows = guided_picks(report, min(per_round, iterations - length(vectors)); max_similarity = cfg["Max pick similarity"])
-        new = guided_vectors(report.directions, rows)
+        new = guided_vectors(report.directions, picks.rows)
         first = length(vectors) + 1
         append!(vectors, new)
         if n_masters > 1

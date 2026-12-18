@@ -4,7 +4,7 @@ using Logging
 using LinearAlgebra, Random, Statistics, DataFrames, CSV, JuMP
 
 """
-Tests of the certified coverage measure (src/model/sampling/coverage.jl, docs/coverage_measure.pdf).
+Tests of the certified coverage measure (src/model/master/coverage.jl, docs/coverage_measure.pdf).
 
 Usage:
   julia --project=. tests/coverage_tests.jl
@@ -277,9 +277,9 @@ end
         report = (directions = directions, n_directions = 3, σ = [1.0, 1.0],
                   verified = (X = [-1.0 1.0; -1.0 1.0],),
                   outer_x = [5.0 5.1 0.0 0 0 0; 0.0 0.2 5.0 0 0 0])
-        @test guided_picks(report, 2) == [1, 3]
-        @test guided_picks(report, 3) == [1, 3, 2]                     # the skipped one fills the rest
-        @test guided_picks(report, 2; max_similarity = 1.0) == [1, 2]  # no filter: rank order
+        @test guided_picks(report, 2) == (rows = [1, 3], skipped = 1, filled = 0)
+        @test guided_picks(report, 3) == (rows = [1, 3, 2], skipped = 1, filled = 1)   # the skipped one fills the rest
+        @test guided_picks(report, 2; max_similarity = 1.0).rows == [1, 2]             # no filter: rank order
     end
 
     @testset "The report on the toy" begin
