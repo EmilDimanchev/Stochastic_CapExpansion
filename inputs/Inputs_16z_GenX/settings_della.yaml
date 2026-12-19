@@ -15,6 +15,9 @@ Workers: 64
   "Cuts retained per subproblem": 333
 "Cut export settings":
   "Export cuts": true
+"Coverage settings":
+  "Coverage measure": true # final coverage measure after GridFill: Summary/Coverage_ranges.csv, Coverage_directions.csv, COVERAGE| lines
+  "Guided directions": true # MGA directions picked in rounds from the coverage gaps; held-out WC trend in Summary/Coverage_trend.csv
 Solver: "Gurobi"
 Log style: "della"
 "Master problem settings":
