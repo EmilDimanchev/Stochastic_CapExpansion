@@ -99,6 +99,14 @@ _pm_objective(MP, pool, settings) = (separate!(pool, MP, settings, 0.5); objecti
         directions = [[1.0, 9.0], [1.0, -9.0], [-1.0, 9.0], [-1.0, -9.0]]
         @test Set.(direction_queues(directions, [1.0, 0.0], 2)) == [Set([1, 2]), Set([3, 4])]
         @test Set.(direction_queues(directions, [0.0, 0.0], 2)) == [Set([1, 3]), Set([2, 4])]
+        # Anchors: chains of neighbouring weights, each from its middle outwards, upper side first
+        w = ANCHOR_RISK_WEIGHTS
+        @test [collect(w[q]) for q in anchor_queues(w, 2)] == [[0.3, 0.2, 0.4, 0.1, 0.5, 0.0], [0.8, 0.9, 0.7, 1.0, 0.6]]
+        @test [collect(w[q]) for q in anchor_queues(w, 1)] == [[0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2, 0.9, 0.1, 1.0, 0.0]]
+        for n in 1:4
+            q = anchor_queues(w, n)
+            @test sort(reduce(vcat, q)) == 1:length(w) && maximum(length, q) - minimum(length, q) <= 1
+        end
     end
 
     @testset "Turns don't overlap" begin
@@ -166,6 +174,17 @@ _pm_objective(MP, pool, settings) = (separate!(pool, MP, settings, 0.5); objecti
                 @test Set(o.pid for o in [first_batch; second_batch]) == Set(pids)
                 @test any(startswith("optimality_cut_Test_0.5_"), pool_cut_names(pool2))   # the second batch's cuts reach this process
                 @test_throws ErrorException run_jobs_on_masters!(cost_solve_job!, [(0.5,)], [[1]], masters, pool2, MP2)   # one queue per master
+                # Every master gets the main pool's cuts it doesn't have, once, at its next job
+                share_pool!(masters, pool2, MP2)
+                @test all(m -> issubset(pool_cut_names(pool2), masters.known[m]), 1:2)
+                waiting = length.(masters.incoming)
+                share_pool!(masters, pool2, MP2)
+                @test length.(masters.incoming) == waiting
+                run_jobs_on_masters!(cost_solve_job!, [(0.8,), (0.5,)], [[1], [2]], masters, pool2, MP2)
+                @test all(o -> isapprox(o.cost, expected[o.w]; rtol = 3tol), [take!(results) for _ in 1:2])
+                # A change to every master's context, after they started
+                update_masters!(report_context!, masters, "tag")
+                @test sort([take!(results).pid for _ in 1:2]) == sort(pids)
             finally
                 stop_masters!(masters)
             end
@@ -184,6 +203,29 @@ _pm_objective(MP, pool, settings) = (separate!(pool, MP, settings, 0.5); objecti
                 @test occursin(text, message)
                 @test workers() == before && seconds < 120
             end
+            # The anchors on 2 masters, in chains with cuts exchanged, give the anchors of one master, in the same order
+            resolved = resolve_all_settings(settings, Dict())
+            anchor_run() = (out = mktempdir();
+                ExplorationRun(inputs, resolved, build_planning_model(inputs, resolved; risk_aversion_weight = resolved["Risk aversion weight"]), SPs, nothing, false,
+                               out, out, "a", CutPool(resolved), FinalSolve[], false, String[], nothing, nothing, [], [], [], [], [], time(), 0, 0, 0.0, 0, myid()))
+            weights = ANCHOR_RISK_WEIGHTS
+            run1, run2 = anchor_run(), anchor_run()
+            values1, plans1 = run_anchors!(run1, weights)
+            masters = start_mga_masters(run2, 2)
+            try
+                values2, plans2 = run_anchors_on_masters!(run2, weights, masters)
+                @test run2.run_labels == run1.run_labels == ["Risk_Weight_$w" for w in weights]
+                @test size(plans2) == size(plans1)
+                objective(v, w) = w*v[w]["System Expected"] + (1 - w)*v[w]["System CVaR"]
+                @test all(w -> isapprox(objective(values2, w), objective(values1, w); rtol = 3tol), weights)
+                # Then the budget on each master, and the main pool's cuts they lack
+                prepare_mga_masters!(run2, masters, values2)
+                @test all(m -> issubset(pool_cut_names(run2.cut_pool), masters.known[m]), 1:2)
+            finally
+                stop_masters!(masters)
+            end
+            @test workers() == before
+
             @test run_all_subproblems(SPs, inputs, settings, fill(1000.0, length(inputs["Resources"])), zeros(inputs["Number of lines"]))[1]["coeff"] == 1
         finally
             isempty(added) || rmprocs(added)
