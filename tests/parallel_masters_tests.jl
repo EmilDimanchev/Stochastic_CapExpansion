@@ -150,6 +150,28 @@ _pm_objective(MP, pool, settings) = (separate!(pool, MP, settings, 0.5); objecti
             out = benders_algorithm(inputs, settings, MP, SPs, "After"; cut_pool = pool, mga_vector = 99)
             @test length(out["Gaps"]) <= 3
 
+            # The same masters for several batches (guided MGA's rounds): no new processes, and each keeps its pool
+            MP2, pool2 = build_planning_model(inputs, settings), CutPool(settings)
+            masters = start_masters(2, pool2, MP2, SPs, inputs, settings; make_context = cost_solve_context, context_args = (results,), files = jobs_file)
+            try
+                pids = copy(masters.pids)
+                run_jobs_on_masters!(cost_solve_job!, [(0.3,), (0.8,)], [[1], [2]], masters, pool2, MP2)
+                first_batch = [take!(results) for _ in 1:2]
+                @test masters.pids == pids && issubset(pids, workers())          # still running between batches
+                n_main = length(pool_cut_names(pool2))
+                @test n_main > 0
+                run_jobs_on_masters!(cost_solve_job!, [(0.5,), (0.3,)], [[1], [2]], masters, pool2, MP2)
+                second_batch = [take!(results) for _ in 1:2]
+                @test all(o -> isapprox(o.cost, expected[o.w]; rtol = 3tol), [first_batch; second_batch])
+                @test Set(o.pid for o in [first_batch; second_batch]) == Set(pids)
+                @test any(startswith("optimality_cut_Test_0.5_"), pool_cut_names(pool2))   # the second batch's cuts reach this process
+                @test_throws ErrorException run_jobs_on_masters!(cost_solve_job!, [(0.5,)], [[1]], masters, pool2, MP2)   # one queue per master
+            finally
+                stop_masters!(masters)
+            end
+            @test workers() == before && isempty(masters.pids)
+            @test_throws ErrorException run_jobs_on_masters!(cost_solve_job!, [(0.5,)], [[1], Int[]], masters, pool2, MP2)   # stopped
+
             # A failing job, or a dead process holding the turn, stops the run instead of hanging it
             for (kind, text) in (("error", "fails on purpose"), ("die", "ProcessExitedException"))
                 message = ""

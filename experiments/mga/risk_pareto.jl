@@ -419,7 +419,8 @@ end
 # (evaluation_directions) for a low-noise trend. Both go to Summary/Coverage_trend.csv.
 # An MGA solve along n whose plan is verified closes the gap along n (note, Proposition 7), so each round
 # goes where the verified plans are furthest from what the cuts allow. Stops after `iterations` vectors
-# at most. Returns the vectors solved.
+# at most. With several masters, the same master processes run every round (start_mga_masters). Returns the
+# vectors solved.
 function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matrix{Float64}, iterations::Int, n_masters::Int)
     cfg = run.settings["Coverage settings"]
     budget_spec = mga_budget_spec(extreme_values, run.settings["Budget settings"])
@@ -444,34 +445,40 @@ function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matr
         last_evaluated = length(vectors)
     end
     @info("=== Guided MGA: up to $iterations directions, $(cfg["Directions per round"]) per round, until WC >= $(1 - cfg["Coverage target"])")
-    while length(vectors) < iterations
-        pass += 1
-        every > 0 && (last_evaluated < 0 || length(vectors) - last_evaluated >= every) && evaluate!()
-        report = run_coverage(run.bank, coverage_cut_bank(run, Ref(nothing)), budget_spec, run.inputs, run.settings;
-                              anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass),
-                              directions = pool[:, (pass - 1) * N + 1 : pass * N], coverage_workers(run)...)
-        done = report.wc >= 1 - cfg["Coverage target"]
-        # Picked before logging (cheap), so the round's line can say how many candidates were too similar
-        picks = guided_picks(report, min(per_round, iterations - length(vectors)); max_similarity = cfg["Max pick similarity"])
-        @info(@sprintf("COVERAGE| round %d, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ%s", pass, length(vectors), report.wc, report.wc_se, report.max_gap,
-                       done ? "" : @sprintf(" | picks: ranks [%s] | %d skipped as too similar (cos > %.2f), %d of those used to fill",
-                                            join(picks.rows, ", "), picks.skipped, cfg["Max pick similarity"], picks.filled)))
-        record_coverage_trend!(trend, run, length(vectors), "candidates", report)
-        if done
-            @info("Guided MGA: coverage target reached after $(length(vectors)) directions")
-            break
-        end
-        new = guided_vectors(report.directions, picks.rows)
-        first = length(vectors) + 1
-        append!(vectors, new)
-        if n_masters > 1
-            run_mga_on_masters!(run, new, extreme_values, anchor_plans, n_masters; first = first, total = iterations)
-        else
-            for (j, vector) in enumerate(new)
-                run_mga_vector!(run, first + j - 1, iterations, vector, budget.levels, budget.budgets, budget.constraint_dict, budget.cap_schedule)
-                finish_mga_vector!(run, first + j - 1, iterations)
+    # Several masters are started once and kept for every round: a start took ~20 s at 16 zones
+    masters = n_masters > 1 ? start_mga_masters(run, extreme_values, n_masters) : nothing
+    try
+        while length(vectors) < iterations
+            pass += 1
+            every > 0 && (last_evaluated < 0 || length(vectors) - last_evaluated >= every) && evaluate!()
+            report = run_coverage(run.bank, coverage_cut_bank(run, Ref(nothing)), budget_spec, run.inputs, run.settings;
+                                  anchors = anchors, cfg = round_cfg, rng = Xoshiro(something(run.settings["Seed"], 0) + pass),
+                                  directions = pool[:, (pass - 1) * N + 1 : pass * N], coverage_workers(run)...)
+            done = report.wc >= 1 - cfg["Coverage target"]
+            # Picked before logging (cheap), so the round's line can say how many candidates were too similar
+            picks = guided_picks(report, min(per_round, iterations - length(vectors)); max_similarity = cfg["Max pick similarity"])
+            @info(@sprintf("COVERAGE| round %d, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ%s", pass, length(vectors), report.wc, report.wc_se, report.max_gap,
+                           done ? "" : @sprintf(" | picks: ranks [%s] | %d skipped as too similar (cos > %.2f), %d of those used to fill",
+                                                join(picks.rows, ", "), picks.skipped, cfg["Max pick similarity"], picks.filled)))
+            record_coverage_trend!(trend, run, length(vectors), "candidates", report)
+            if done
+                @info("Guided MGA: coverage target reached after $(length(vectors)) directions")
+                break
+            end
+            new = guided_vectors(report.directions, picks.rows)
+            first = length(vectors) + 1
+            append!(vectors, new)
+            if n_masters > 1
+                run_mga_on_masters!(run, new, extreme_values, anchor_plans, n_masters; first = first, total = iterations, masters = masters)
+            else
+                for (j, vector) in enumerate(new)
+                    run_mga_vector!(run, first + j - 1, iterations, vector, budget.levels, budget.budgets, budget.constraint_dict, budget.cap_schedule)
+                    finish_mga_vector!(run, first + j - 1, iterations)
+                end
             end
         end
+    finally
+        masters === nothing || stop_masters!(masters)
     end
     every > 0 && length(vectors) != last_evaluated && evaluate!()
     return vectors
