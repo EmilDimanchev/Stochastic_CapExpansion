@@ -42,7 +42,7 @@ mutable struct ExplorationRun
     n_solves::Int                  # SOLVE| lines so far
     n_iters::Int                   # Benders iterations over those solves
     checkpoint_time::Float64       # seconds spent on incremental Summary writes
-    direction::Int                 # number of the MGA vector being solved (0 before the first)
+    direction::Int                 # number of the MGA vector (or anchor) being solved (0 before the first)
     recorder::Int                  # the process that records solves: this one, except on a parallel master (parallel_mga.jl)
 end
 
@@ -87,7 +87,8 @@ write_summary!(run::ExplorationRun) =
 function record_solve!(run::ExplorationRun, tag, label, out, archive_before; budgets = nothing, weight = nothing, map_result = run.mapping,
         pool_after = pool_size(run))
     if run.recorder != myid()
-        remotecall_fetch(record_from_master, run.recorder, run.direction, tag, label, out, archive_before, pool_after; budgets = budgets)
+        remotecall_fetch(record_from_master, run.recorder, run.direction, tag, label, out, archive_before, pool_after;
+                         budgets = budgets, weight = weight, map_result = map_result)
         return release_heavy_payload!(out)
     end
     inputs, settings = run.inputs, run.settings
@@ -135,35 +136,43 @@ end
 # returns extreme_values: for each weight w, that solve's operating CVaR, Inv + CVaR ("System CVaR")
 # and Inv + expected cost ("System Expected"), in scaled cost units. The weights 0.0 and 1.0 set the
 # MGA budget's scale. Also returns the plans' capacities (resources then lines, one column per weight).
+# With several masters the anchors run on them instead (run_anchors_on_masters!, parallel_mga.jl).
 function run_anchors!(run::ExplorationRun, weights)
+    @info("=== Anchors: $(length(weights)) risk weights")
+    anchors = map(enumerate(weights)) do (i, risk)
+        anchor = solve_anchor!(run, i, length(weights), risk)
+        log_memory_status("after Risk_Weight_$risk (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans)")
+        anchor
+    end
+    return anchor_results(weights, anchors)
+end
+
+# Anchor i (of n) at risk weight `risk`, on run.MP: solves and records it, and returns its plan (resources
+# then lines) and extreme values (see run_anchors!). Runs on the main process or on a parallel master.
+function solve_anchor!(run::ExplorationRun, i, n, risk)
     inputs, settings, MP = run.inputs, run.settings, run.MP
     scaling = settings["Scaling factor cost"]
-    extreme_values = Dict()
-    plans = Vector{Float64}[]
-    @info("=== Anchors: $(length(weights)) risk weights")
-    for (i, risk) in enumerate(weights)
-        case_name = "Risk_Weight_"*string(risk)
-        set_objective_bendersMP!(MP, "System_Weighted_CVaR", inputs, settings; obj_weight = risk)
-        trim_cuts!(MP, run.cut_pool)
-        archive_before = pool_size(run)
-        output = benders_algorithm(inputs, settings, MP, run.SPs, case_name; Eval_SPs = run.Eval_SPs, mapping = run.mapping,
-                                   risk_aversion_weight = risk, cut_pool = run.cut_pool, solve_type = "Anchor", mga_vector = 0)
-        # Not mapped at risk = 0 (with a tolerance for machine precision): its intermediate iterates
-        # are unbounded in EV, which would distort the Summary
-        record_solve!(run, "A $i/$(length(weights)) w=$risk", case_name, output, archive_before;
-                      weight = risk, map_result = run.mapping && risk >= 0.00001)
-        push!(plans, vcat(output["MP"]["Capacity"], output["MP"]["Line expansion"]))
-        extreme_values[risk] = Dict("CVaR" => output["CVaR"]/scaling,
-                                    "System CVaR" => (output["CVaR"] + output["MP"]["Inv_cost"])/scaling,
-                                    "System Expected" => (output["Expected Value"] + output["MP"]["Inv_cost"])/scaling)
-
-        log_detail("Risk weight $risk solution has investment cost of $(output["MP"]["Inv_cost"])")
-        log_detail("Expected value system cost of " * "Risk weight $risk" * " solution: $(output["Expected Value"] + output["MP"]["Inv_cost"])")
-        log_detail("Risk adjusted system cost of " * "Risk weight $risk" * " solution: $((1-risk)*output["CVaR"] + risk*output["Expected Value"]+ output["MP"]["Inv_cost"])")
-        log_memory_status("after $case_name (cut pool $(pool_size(run)) cuts, bank $(length(run.bank)) plans)")
-    end
-    return extreme_values, reduce(hcat, plans)
+    case_name = "Risk_Weight_"*string(risk)
+    run.direction = i       # orders the Summary when solved on parallel masters
+    set_objective_bendersMP!(MP, "System_Weighted_CVaR", inputs, settings; obj_weight = risk)
+    trim_cuts!(MP, run.cut_pool)
+    archive_before = pool_size(run)
+    output = benders_algorithm(inputs, settings, MP, run.SPs, case_name; Eval_SPs = run.Eval_SPs, mapping = run.mapping,
+                               risk_aversion_weight = risk, cut_pool = run.cut_pool, solve_type = "Anchor", mga_vector = 0)
+    inv, ev, cvar = output["MP"]["Inv_cost"], output["Expected Value"], output["CVaR"]
+    plan = vcat(output["MP"]["Capacity"], output["MP"]["Line expansion"])
+    # Not mapped at risk = 0 (with a tolerance for machine precision): its intermediate iterates
+    # are unbounded in EV, which would distort the Summary
+    record_solve!(run, "A $i/$n w=$risk", case_name, output, archive_before;
+                  weight = risk, map_result = run.mapping && risk >= 0.00001)
+    log_detail("Risk weight $risk solution has investment cost of $inv")
+    log_detail("Expected value system cost of Risk weight $risk solution: $(ev + inv)")
+    log_detail("Risk adjusted system cost of Risk weight $risk solution: $((1-risk)*cvar + risk*ev + inv)")
+    return (plan = plan, values = Dict("CVaR" => cvar/scaling, "System CVaR" => (cvar + inv)/scaling, "System Expected" => (ev + inv)/scaling))
 end
+
+# extreme_values and plans (run_anchors!) from solve_anchor!'s results, in the order of `weights`
+anchor_results(weights, anchors) = (Dict(risk => a.values for (risk, a) in zip(weights, anchors)), reduce(hcat, [a.plan for a in anchors]))
 
 # Stage 2. Adds the MGA budget constraint(s) to the master, scaled by the anchors' extreme_values.
 # Returns (budgets, constraint_dict, levels, cap_schedule): the budget values and constraint refs
@@ -419,13 +428,14 @@ end
 # (evaluation_directions) for a low-noise trend. Both go to Summary/Coverage_trend.csv.
 # An MGA solve along n whose plan is verified closes the gap along n (note, Proposition 7), so each round
 # goes where the verified plans are furthest from what the cuts allow. Stops after `iterations` vectors
-# at most. Returns the vectors solved.
-function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matrix{Float64}, iterations::Int, n_masters::Int)
+# at most. `masters`: running MGA masters (prepare_mga_masters!), which solve every round's directions, or
+# nothing to solve them here. Returns the vectors solved.
+function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matrix{Float64}, iterations::Int, masters::Union{MasterSet, Nothing})
     cfg = run.settings["Coverage settings"]
     budget_spec = mga_budget_spec(extreme_values, run.settings["Budget settings"])
     anchors = coverage_anchors()
     round_cfg = merge(cfg, Dict("Ranges" => false))
-    budget = n_masters > 1 ? nothing : add_mga_budget!(run, extreme_values)
+    budget = masters === nothing ? add_mga_budget!(run, extreme_values) : nothing
     # Every round's candidate directions, drawn once: round r takes block r of N columns. Directions come
     # in orthogonal blocks of up to the number of varying capacities (random_directions), so consecutive
     # rounds probe directions orthogonal to the earlier rounds' too, until that number is used up.
@@ -464,8 +474,8 @@ function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matr
         new = guided_vectors(report.directions, picks.rows)
         first = length(vectors) + 1
         append!(vectors, new)
-        if n_masters > 1
-            run_mga_on_masters!(run, new, extreme_values, anchor_plans, n_masters; first = first, total = iterations)
+        if masters !== nothing
+            run_mga_on_masters!(run, new, extreme_values, anchor_plans, length(masters.pids); first = first, total = iterations, masters = masters)
         else
             for (j, vector) in enumerate(new)
                 run_mga_vector!(run, first + j - 1, iterations, vector, budget.levels, budget.budgets, budget.constraint_dict, budget.cap_schedule)
@@ -600,32 +610,40 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
                          outcome_writer(inputs, settings, summary_folder, summary_name; run_id = "$(summary_name) | $(results_folder)"),
                          run_settings["Run log"], [], [], [], [], [], time(), 0, 0, 0.0, 0, myid())
 
-    extreme_values, anchor_plans = run_anchors!(run, anchor_weights)
+    # Several masters are started once, for the anchors and every MGA direction (guided rounds included)
+    masters = n_masters > 1 ? start_mga_masters(run, n_masters) : nothing
+    local extreme_values, vectors
+    try
+        extreme_values, anchor_plans = masters === nothing ? run_anchors!(run, anchor_weights) : run_anchors_on_masters!(run, anchor_weights, masters)
 
-    export_cuts && !run_settings["Capacity exploration"] && @warn("Export cuts is on but Capacity exploration is off, so no cut archive will be written.")
-    if !run_settings["Capacity exploration"]
-        finish_outcome_file!(run)
-        log_done(run)
-        return nothing
-    end
-
-    vector_set = run_settings["Vector set"]
-    guided = settings["Coverage settings"]["Guided directions"]
-    guided && vector_set !== nothing && error("\"Guided directions\" picks its own directions; it can't be combined with a \"Vector set\".")
-    vectors = vector_set !== nothing || guided ? vector_set : generate_weights(iterations, length(capacity_variables(MP)), run_settings["Vector type"], settings)
-    n_anchor_solves, t_mga = run.n_solves, time()
-    if guided
-        vectors = run_guided_mga!(run, extreme_values, anchor_plans, iterations, n_masters)
-    elseif n_masters > 1
-        run_mga_on_masters!(run, vectors[1:iterations], extreme_values, anchor_plans, n_masters)
-    else
-        budgets, constraint_dict, levels, cap_schedule = add_mga_budget!(run, extreme_values)
-        for iteration in 1:iterations
-            run_mga_vector!(run, iteration, iterations, vectors[iteration], levels, budgets, constraint_dict, cap_schedule)
-            finish_mga_vector!(run, iteration, iterations)
+        export_cuts && !run_settings["Capacity exploration"] && @warn("Export cuts is on but Capacity exploration is off, so no cut archive will be written.")
+        if !run_settings["Capacity exploration"]
+            finish_outcome_file!(run)
+            log_done(run)
+            return nothing
         end
+
+        vector_set = run_settings["Vector set"]
+        guided = settings["Coverage settings"]["Guided directions"]
+        guided && vector_set !== nothing && error("\"Guided directions\" picks its own directions; it can't be combined with a \"Vector set\".")
+        vectors = vector_set !== nothing || guided ? vector_set : generate_weights(iterations, length(capacity_variables(MP)), run_settings["Vector type"], settings)
+        n_anchor_solves, t_mga = run.n_solves, time()
+        masters === nothing || prepare_mga_masters!(run, masters, extreme_values)
+        if guided
+            vectors = run_guided_mga!(run, extreme_values, anchor_plans, iterations, masters)
+        elseif masters !== nothing
+            run_mga_on_masters!(run, vectors[1:iterations], extreme_values, anchor_plans, n_masters; masters = masters)
+        else
+            budgets, constraint_dict, levels, cap_schedule = add_mga_budget!(run, extreme_values)
+            for iteration in 1:iterations
+                run_mga_vector!(run, iteration, iterations, vectors[iteration], levels, budgets, constraint_dict, cap_schedule)
+                finish_mga_vector!(run, iteration, iterations)
+            end
+        end
+        @info("=== MGA done: $(run.n_solves - n_anchor_solves) solves of $(length(vectors)) directions in $(round(time() - t_mga; digits = 1)) s on $n_masters master(s)")
+    finally
+        masters === nothing || stop_masters!(masters)
     end
-    @info("=== MGA done: $(run.n_solves - n_anchor_solves) solves of $(length(vectors)) directions in $(round(time() - t_mga; digits = 1)) s on $n_masters master(s)")
     # Off by default; uncomment for a run-level Gaps.csv: write_gaps!(run.gaps, run.run_labels, joinpath(results_folder, "Gaps"))
 
     gridfill_picks = GridFillPick[]

@@ -24,3 +24,6 @@ function failing_job!(c, kind)
         run_all_subproblems(c.SPs, c.inputs, c.settings, x, x_line; minimal_payload = true)
     end
 end
+
+# For update_masters!: says which process ran it
+report_context!(c, tag) = put!(c.results, (tag = tag, pid = myid()))
