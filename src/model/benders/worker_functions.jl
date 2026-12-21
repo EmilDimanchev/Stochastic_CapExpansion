@@ -572,7 +572,10 @@ end
 # Capacities a subproblem is solved at (MW): bound changes on the fixed x / x_line variables and on the
 # variables they limit, made in place in the solver so the next solve can warm-start from the previous
 # basis (prepare_subproblem_start!). Always go through this: fixing x alone leaves those limits behind.
+# Slightly negative capacities count as zero in the rows that hold x too (see set_capacity_bounds!): at -0.02 MW of
+# storage, charge + discharge <= x has no solution.
 function set_subproblem_capacity!(SP::Model, capacity::AbstractVector{<:Real}, capacity_line::AbstractVector{<:Real})
+    capacity, capacity_line = max.(capacity, 0.0), max.(capacity_line, 0.0)
     fix.(SP[:x], capacity)
     fix.(SP[:x_line], capacity_line)
     set_capacity_bounds!(SP, capacity, capacity_line)

@@ -164,11 +164,14 @@ function add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_li
     x_hat = vcat(x_prev, x_prev_line)
     functions, rhs, names = MOI.ScalarAffineFunction{Float64}[], Float64[], String[]
     for I in CartesianIndices(MP[:alpha])
-        slopes = vcat(view(cap_dual, :, I), view(line_dual, :, I)) ./ scaling_factor_cost
+        # An unsolved block's row is 0 >= 0: its objective and duals (e.g. an infeasibility ray) are no bound on
+        # anything, and without alpha in the row they would limit x itself
+        solved = coeffs[I] != 0
+        slopes = solved ? vcat(view(cap_dual, :, I), view(line_dual, :, I)) ./ scaling_factor_cost : zeros(R+L)
         terms = [MOI.ScalarAffineTerm(-slopes[i], x_vars[i]) for i in 1:R+L]
         push!(terms, MOI.ScalarAffineTerm(Float64(coeffs[I]), alpha_vars[I]))
         push!(functions, MOI.ScalarAffineFunction(terms, 0.0))
-        push!(rhs, SP_obj[I]/scaling_factor_cost - dot(slopes, x_hat))
+        push!(rhs, solved ? SP_obj[I]/scaling_factor_cost - dot(slopes, x_hat) : 0.0)
         push!(names, "optimality_cut_$(case)_$(iteration)_[$(join(Tuple(I), ","))]")
     end
     return add_cut_rows!(MP, functions, rhs, names)     # name => ConstraintRef, which the caller keeps (see CutPool)
