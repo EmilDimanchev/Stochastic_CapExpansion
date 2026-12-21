@@ -20,7 +20,7 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
         rng, MP = MersenneTwister(5), build_planning_model(inputs, settings)
         dims, R, L, scale = size(MP[:alpha]), length(MP[:x]), length(MP[:x_line]), settings["Scaling factor cost"]
         θ, g, g_line, coeff = 1e9 .* rand(rng, dims...), -1e4 .* rand(rng, R, dims...), -1e3 .* rand(rng, L, dims...), ones(dims...)
-        coeff[2], g[3] = 0, 0.0                                       # a subproblem that didn't solve, and a zero slope
+        g[3] = 0.0                                                    # a zero slope
         x̂, x̂_line = 500 .* rand(rng, R), 100 .* rand(rng, L)
         added = add_optimality_cuts!(MP, θ, g, g_line, x̂, x̂_line, coeff, inputs, settings, 7, "direct")
         reference = @constraint(MP, [s in 1:dims[1], f in 1:dims[2], k in 1:dims[3], b in 1:dims[4]],
@@ -34,5 +34,18 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
             @test all(v -> coefficient(mine.func, v) == coefficient(jump.func, v), variables)
             @test mine.set.lower - mine.func.constant ≈ jump.set.lower - jump.func.constant rtol = 1e-12
         end
+    end
+
+    @testset "A subproblem that didn't solve puts no limit on capacity" begin
+        rng, MP = MersenneTwister(6), build_planning_model(inputs, settings)
+        dims, R, L = size(MP[:alpha]), length(MP[:x]), length(MP[:x_line])
+        coeff = ones(dims...); coeff[2] = 0
+        # What an infeasible solve leaves behind: large slopes that would force capacity to be built
+        added = add_optimality_cuts!(MP, 1e9 .* rand(rng, dims...), fill(-1e5, R, dims...), zeros(L, dims...),
+                                     zeros(R), zeros(L), coeff, inputs, settings, 1, "unsolved")
+        row(I) = constraint_object(added["optimality_cut_unsolved_1_[$(join(Tuple(I), ","))]"])
+        unsolved, solved = row(CartesianIndices(dims)[2]), row(CartesianIndices(dims)[1])
+        @test all(v -> coefficient(unsolved.func, v) == 0, all_variables(MP)) && unsolved.set.lower == 0
+        @test coefficient(solved.func, MP[:alpha][1]) == 1 && coefficient(solved.func, MP[:x][1]) != 0
     end
 end

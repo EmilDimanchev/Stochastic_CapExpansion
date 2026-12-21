@@ -98,13 +98,16 @@ end
     end
 
     @testset "Slightly negative capacity solves as zero" begin
-        x, l = copy(points[12][1]), points[12][2]
-        storage = inputs["Number of generation resources"] + 1 # its charge/discharge row keeps x, so leave it positive
-        x[1:storage-1] .= max.(x[1:storage-1], 0.0); x[1] = 0.0
-        zero_cost = solve!(bounds_SP, (x, l))
-        x[1] = -1e-4 # within the master's feasibility tolerance
-        tiny = solve!(bounds_SP, (x, l))
-        @test tiny["coeff"] == 1
-        @test tiny["SP objective"] ≈ zero_cost["SP objective"] rtol = 1e-6
+        storage = inputs["Number of generation resources"] + 1   # its charge + discharge <= x row holds x itself
+        # Within the master's feasibility tolerance, and -0.02 MW, which the HiGHS master has returned for storage
+        for (r, tiny) in ((1, -1e-4), (storage, -0.02), (storage, -1e-3))
+            x, l = max.(points[12][1], 0.0), points[12][2]
+            x[r] = 0.0
+            at_zero = solve!(bounds_SP, (x, l))
+            x[r] = tiny
+            below = solve!(bounds_SP, (x, l))
+            @test below["coeff"] == 1
+            @test below["SP objective"] ≈ at_zero["SP objective"] rtol = 1e-6
+        end
     end
 end
