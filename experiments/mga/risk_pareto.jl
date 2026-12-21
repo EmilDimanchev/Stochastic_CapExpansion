@@ -379,17 +379,21 @@ end
 # cost, the outer set the master LP with every cut the run made. Writes Coverage_ranges.csv and
 # Coverage_directions.csv next to the Summary and a COVERAGE| block in the log. Guarded like the cut
 # export: a failure here can't affect anything the run has written. Measured on the held-out directions
-# (evaluation_directions), so its WC continues a guided run's trend. Returns the report, or nothing.
+# (evaluation_directions), so its WC continues a guided run's trend. With grouped directions, WC over
+# single capacities is logged too, as in the trend. Returns the report, or nothing.
 function run_coverage_stage!(run::ExplorationRun, extreme_values, cut_store)
     cfg = run.settings["Coverage settings"]
     cfg["Coverage measure"] || return nothing
     @info("=== Coverage measure")
     try
-        report = run_coverage(run.bank, coverage_cut_bank(run, cut_store), mga_budget_spec(extreme_values, run.settings["Budget settings"]),
-                              run.inputs, run.settings; anchors = coverage_anchors(), cfg = cfg,
-                              directions = evaluation_directions(run), coverage_workers(run)...)
+        cuts, budget_spec = coverage_cut_bank(run, cut_store), mga_budget_spec(extreme_values, run.settings["Budget settings"])
+        report = run_coverage(run.bank, cuts, budget_spec, run.inputs, run.settings; anchors = coverage_anchors(), cfg = cfg,
+                              directions = evaluation_directions(run, cfg), coverage_workers(run)...)
         log_coverage(report)
         write_coverage_csvs(report, run.summary_folder)
+        for (set, set_cfg) in evaluation_sets(cfg)[2:end]
+            log_held_out(set, held_out_coverage(run, cuts, budget_spec, set_cfg), "at the end")
+        end
         return report
     catch e
         @error("Coverage measure failed; the run's other results are unaffected", exception = (e, catch_backtrace()))
@@ -397,20 +401,34 @@ function run_coverage_stage!(run::ExplorationRun, extreme_values, cut_store)
     end
 end
 
-# The anchors' names, and the spread σ of their plans that scales every test direction (as run_coverage's)
+# The anchors' names, and the space the test directions are drawn in, scaled by their plans (as run_coverage's)
 coverage_anchors() = ["Risk_Weight_$w" for w in ANCHOR_RISK_WEIGHTS]
-coverage_spread(run::ExplorationRun) = anchor_spread(reduce(hcat, [fs.x for fs in run.bank if fs.name in coverage_anchors()]))
+coverage_space(run::ExplorationRun, cfg) = direction_space(run.inputs, cfg, reduce(hcat, [fs.x for fs in run.bank if fs.name in coverage_anchors()]))
 
 # The held-out test directions: "Directions" of them from their own random stream, so they are never
 # among a guided round's candidates (drawn from "Seed"). No MGA solve is aimed at them, so WC on them
 # measures coverage without favouring the directions the guided solves targeted, and the same set every
 # time makes the change between measurements nearly free of sampling noise.
 const EVALUATION_SEED_OFFSET = 1_000_003
-evaluation_directions(run::ExplorationRun) = random_directions(coverage_spread(run), run.settings["Coverage settings"]["Directions"],
-                                                               Xoshiro(something(run.settings["Seed"], 0) + EVALUATION_SEED_OFFSET))
+evaluation_directions(run::ExplorationRun, cfg) = random_directions(coverage_space(run, cfg), cfg["Directions"],
+                                                                    Xoshiro(something(run.settings["Seed"], 0) + EVALUATION_SEED_OFFSET))
+
+# The held-out measurements, as trend label => "Coverage settings": in the run's own direction space, and
+# with grouped directions also over single capacities. The second shows whether guiding by groups costs
+# coverage of the capacities themselves, and can be compared with runs in the "capacity" space.
+function evaluation_sets(cfg)
+    base = merge(cfg, Dict("Ranges" => false))
+    sets = ["held-out" => base]
+    cfg["Direction space"] == "capacity" || push!(sets, "held-out, capacity" => merge(base, Dict("Direction space" => "capacity")))
+    return sets
+end
+held_out_coverage(run::ExplorationRun, cuts, budget_spec, cfg) =
+    run_coverage(run.bank, cuts, budget_spec, run.inputs, run.settings; anchors = coverage_anchors(), cfg = cfg,
+                 directions = evaluation_directions(run, cfg), coverage_workers(run)...)
+log_held_out(set, report, when) = @info(@sprintf("COVERAGE| %s, %s: WC %.4f ± %.4f, largest sampled gap %.3f σ", set, when, report.wc, report.wc_se, report.max_gap))
 
 # Adds one coverage measurement to the run's trend and rewrites Summary/Coverage_trend.csv, so a run that
-# stops early keeps the trend so far. `set`: "candidates" (a guided round's) or "held-out".
+# stops early keeps the trend so far. `set`: "candidates" (a guided round's) or a held-out set (evaluation_sets).
 function record_coverage_trend!(trend::Vector, run::ExplorationRun, solved::Int, set::String, report)
     push!(trend, (Directions_solved = solved, Set = set, WC = report.wc, WC_se = report.wc_se, Max_gap = report.max_gap))
     CSV.write(joinpath(run.summary_folder, "Coverage_trend.csv"), DataFrame(trend))
@@ -425,7 +443,9 @@ end
 # the same part of U as an earlier pick, guided_picks), on one master or several. The candidates are
 # drawn once for the whole run, in orthogonal blocks, one block per round. Every "Evaluation every"
 # directions solved (and at the start and the end), WC is also measured on the held-out directions
-# (evaluation_directions) for a low-noise trend. Both go to Summary/Coverage_trend.csv.
+# (evaluation_sets) for a low-noise trend. Both go to Summary/Coverage_trend.csv.
+# "Direction space" sets what the directions weigh: regional technology totals or single capacities
+# (direction_space.jl); Summary/Coverage_groups.csv lists the groups.
 # An MGA solve along n whose plan is verified closes the gap along n (note, Proposition 7), so each round
 # goes where the verified plans are furthest from what the cuts allow. Stops after `iterations` vectors
 # at most. `masters`: running MGA masters (prepare_mga_masters!), which solve every round's directions, or
@@ -437,20 +457,25 @@ function run_guided_mga!(run::ExplorationRun, extreme_values, anchor_plans::Matr
     round_cfg = merge(cfg, Dict("Ranges" => false))
     budget = masters === nothing ? add_mga_budget!(run, extreme_values) : nothing
     # Every round's candidate directions, drawn once: round r takes block r of N columns. Directions come
-    # in orthogonal blocks of up to the number of varying capacities (random_directions), so consecutive
+    # in orthogonal blocks of up to the number of quantities weighed (random_directions), so consecutive
     # rounds probe directions orthogonal to the earlier rounds' too, until that number is used up.
     N, per_round = cfg["Directions"], cfg["Directions per round"]
-    pool = random_directions(coverage_spread(run), N * (cld(iterations, per_round) + 1), Xoshiro(something(run.settings["Seed"], 0)))
-    held_out, every = evaluation_directions(run), cfg["Evaluation every"]
+    space = coverage_space(run, cfg)
+    @info("COVERAGE| directions: " * describe_space(space, run.inputs, cfg))
+    write_direction_groups(space, capacity_variable_names(run.inputs), run.summary_folder)
+    pool = random_directions(space, N * (cld(iterations, per_round) + 1), Xoshiro(something(run.settings["Seed"], 0)))
+    every = cfg["Evaluation every"]
     trend = NamedTuple[]
     vectors = Vector{Float64}[]
     pass = 0
     last_evaluated = -1
     function evaluate!()
-        report = run_coverage(run.bank, coverage_cut_bank(run, Ref(nothing)), budget_spec, run.inputs, run.settings;
-                              anchors = anchors, cfg = round_cfg, directions = held_out, coverage_workers(run)...)
-        @info(@sprintf("COVERAGE| held-out, %d directions solved: WC %.4f ± %.4f, largest sampled gap %.3f σ", length(vectors), report.wc, report.wc_se, report.max_gap))
-        record_coverage_trend!(trend, run, length(vectors), "held-out", report)
+        cuts = coverage_cut_bank(run, Ref(nothing))
+        for (set, set_cfg) in evaluation_sets(cfg)
+            report = held_out_coverage(run, cuts, budget_spec, set_cfg)
+            log_held_out(set, report, "$(length(vectors)) directions solved")
+            record_coverage_trend!(trend, run, length(vectors), set, report)
+        end
         last_evaluated = length(vectors)
     end
     @info("=== Guided MGA: up to $iterations directions, $(cfg["Directions per round"]) per round, until WC >= $(1 - cfg["Coverage target"])")

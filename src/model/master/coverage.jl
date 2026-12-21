@@ -42,7 +42,9 @@ What the report holds (coverage_report):
 
 Scaled coordinates: z = (x − x̄)/σ, with σ_r the spread of capacity r across the anchor plans (as in
 direction_queues). A unit direction ν in z is n = ν./σ in x; x̄ cancels from every width and gap, so
-it is never needed. Capacities with σ_r = 0 get no weight in the random directions.
+it is never needed. Capacities with σ_r = 0 get no weight in the random directions. With "Direction space"
+"region-family" the coordinates are regional technology totals instead of single capacities
+(direction_space.jl); everything above holds with those totals in place of the capacities.
 
 Units. The outer LP is built by build_planning_model, so it is in the master's units: costs divided
 by settings["Scaling factor cost"], capacities in MW. Cuts come in as a CutBank (gridfill_bounds.jl),
@@ -383,19 +385,16 @@ end
 
 #---- Directions -------------------------------------------------------------------------------
 
-# σ_r: how much capacity r differs across the anchor plans (columns of X_anchor). Also the spread
-# run_mga_on_masters! groups its directions by (direction_queues).
-anchor_spread(X_anchor::AbstractMatrix) = vec(maximum(X_anchor; dims = 2) .- minimum(X_anchor; dims = 2))
-
-# N directions in x, one per column: n = ν./σ for ν a unit vector over the m capacities with σ > 0 (zero
-# weight on the others). A support value along n is then in units of σ. The ν come in orthogonal blocks of
+# N directions over the quantities whose scales are σ (the capacities, or a direction space's groups:
+# direction_space.jl), one per column: n = ν./σ for ν a unit vector over the m with σ > 0 (zero weight on
+# the others). A support value along n is then in units of σ. The ν come in orthogonal blocks of
 # up to m: the Q of a QR of an m × m Gaussian matrix, its columns' signs fixed by R's diagonal, is a
 # uniformly random rotation, so each ν is uniform on the sphere (WC stays unbiased) while the directions
 # in a block are mutually orthogonal, which spreads them better than independent draws. Directions from
 # column m + 1 on start a new, independent block.
 function random_directions(σ::AbstractVector, N::Integer, rng::AbstractRNG)
     active = findall(>(0), σ)
-    isempty(active) && error("random_directions: every capacity has the same value in every anchor plan, so there is no scale to sample in.")
+    isempty(active) && error("random_directions: everything weighed has the same value in every anchor plan, so there is no scale to sample in.")
     m = length(active)
     D = zeros(length(σ), N)
     for start in 1:m:N
@@ -414,19 +413,19 @@ end
 
 Rows of `report.directions` (ranked by relative gap) for the next k guided MGA solves. The largest gaps
 first, but a candidate is skipped while the plan its outer LP reached (the maximizer of n·x over U)
-points the same way as an earlier pick's, seen from the verified plans' centre in scaled coordinates:
-cosine above `max_similarity`. Orthogonal directions can still share one vertex of U, and two MGA solves
-aimed at the same vertex mostly find the same plan. When fewer than k candidates pass, the skipped ones
-fill the rest in rank order. `report`: a run_coverage report (directions, outer_x, n_directions, σ,
+points the same way as an earlier pick's, seen from the verified plans' centre in the direction space's
+scaled coordinates (group totals over their spreads): cosine above `max_similarity`. Orthogonal
+directions can still share one vertex of U, and two MGA solves aimed at the same vertex mostly find the same plan. When fewer than k candidates pass, the skipped ones
+fill the rest in rank order. `report`: a run_coverage report (directions, outer_x, n_directions, space,
 verified).
 
 Returns (rows, skipped, filled): the rows picked, how many higher-ranked candidates were skipped as too
 similar on the way, and how many of those then filled the round.
 """
 function guided_picks(report, k::Integer; max_similarity::Real = 0.6)
-    N, σ = report.n_directions, report.σ
+    N, (; A, σ) = report.n_directions, report.space
     centre = vec(mean(report.verified.X; dims = 2))
-    scaled(x) = [σ[r] > 0 ? (x[r] - centre[r]) / σ[r] : 0.0 for r in eachindex(σ)]
+    scaled(x) = (moved = A' * (x .- centre); [σ[g] > 0 ? moved[g] / σ[g] : 0.0 for g in eachindex(σ)])
     unit(v) = (l = norm(v); l > 0 ? v ./ l : v)
     target(row) = unit(scaled(report.outer_x[:, report.directions.Direction[row] + (report.directions.Sign[row] == 1 ? 0 : N)]))
     picks, skipped, aims = Int[], Int[], Vector{Float64}[]
@@ -562,8 +561,9 @@ end
     run_coverage(solves, cuts, budgets, inputs, settings; anchors, cfg, rng, pids, inputs_on_workers)
 
 The whole measure for a finished exploration: verified plans from `solves` (FinalSolves with their
-own θ), the outer LPs from `cuts` (a CutBank in \$) and `budgets` (a budget spec), directions scaled by the
-anchor plans (the solves named in `anchors`). `cfg` is the "Coverage settings" block; with a "Budget
+own θ), the outer LPs from `cuts` (a CutBank in \$) and `budgets` (a budget spec), directions in the space
+`cfg["Direction space"]` scaled by the anchor plans (the solves named in `anchors`; direction_space).
+`cfg` is the "Coverage settings" block; with a "Budget
 tolerance" ε > 0 the set measured is P(δ + ε) (relax_budgets), on both sides (coverage_budget_tolerance
 gives ε, by default the MGA solves' own). `pids`: workers for the outer LPs, one LP each (empty: on this
 process); `inputs_on_workers`: they already hold `inputs` (see outer_supports). `directions`: test
@@ -580,7 +580,8 @@ function run_coverage(solves::AbstractVector, cuts::CutBank, budgets::AbstractDi
     verified = verified_plans(solves, budgets, inputs, settings)
     anchor_x = [fs.x for fs in solves if fs.name in anchors]
     isempty(anchor_x) && error("run_coverage: none of the anchors $(anchors) is among the solves.")
-    σ = anchor_spread(reduce(hcat, anchor_x))
+    space = direction_space(inputs, cfg, reduce(hcat, anchor_x))
+    directions === nothing && (directions = random_directions(space, cfg["Directions"], rng))
 
     if cfg["Cut subset"] == "active"
         # Only the cuts that are some group's best at a solved plan: a smaller bank, still a valid U
@@ -608,11 +609,11 @@ function run_coverage(solves::AbstractVector, cuts::CutBank, budgets::AbstractDi
     fixed = vcat(inputs["Capacity lower bounds"] .>= inputs["Capacity upper bounds"], falses(inputs["Number of lines"]))
     outer(D, seeds) = outer_supports(D, seeds, cuts, budgets, inputs, settings; tol = cfg["Separation tolerance"],
                                      max_rounds = cfg["Max separation rounds"], pids = pids, inputs_on_workers = inputs_on_workers)
-    report = coverage_report(outer, verified.X, σ; names = names, fixed = fixed, aggregates = technology_aggregates(inputs),
-                             n_directions = cfg["Directions"], ranges = cfg["Ranges"], bootstrap = cfg["Bootstrap samples"],
+    report = coverage_report(outer, verified.X, anchor_spread(reduce(hcat, anchor_x)); names = names, fixed = fixed,
+                             aggregates = technology_aggregates(inputs), ranges = cfg["Ranges"], bootstrap = cfg["Bootstrap samples"],
                              rng = rng, directions = directions)
     return merge(report, (verified = verified, outside = outside, cut_validity = validity, n_cuts = n_cuts(cuts),
-                          check_time = t_checks, n_workers = length(pids), σ = σ, budgets = budgets, ε = ε))
+                          check_time = t_checks, n_workers = length(pids), space = space, budgets = budgets, ε = ε))
 end
 
 # Coverage_ranges.csv and Coverage_directions.csv in `folder`
@@ -627,8 +628,8 @@ end
 # plan outside U, and the label counts
 function log_coverage(report)
     t, r = report.lp_times, report.lp_results
-    @info(@sprintf("COVERAGE| budget δ + %.1e·|δ| | WC %.4f ± %.4f over %d directions | largest sampled gap %.3f σ (a lower estimate of the Hausdorff distance) | %d verified plans, %d left out | cut excess at plans %.2e",
-                   report.ε, report.wc, report.wc_se, report.n_directions, report.max_gap, size(report.verified.X, 2), length(report.verified.rejected),
+    @info(@sprintf("COVERAGE| budget δ + %.1e·|δ| | WC %.4f ± %.4f over %d %s directions | largest sampled gap %.3f σ (a lower estimate of the Hausdorff distance) | %d verified plans, %d left out | cut excess at plans %.2e",
+                   report.ε, report.wc, report.wc_se, report.n_directions, report.space.kind, report.max_gap, size(report.verified.X, 2), length(report.verified.rejected),
                    report.cut_validity))
     @info(@sprintf("COVERAGE| outer LPs: %d directions on %s | %d cuts in the bank, at most %d in an LP | separation: mean %.1f rounds, %d capped | checks %.2f s, setup %.2f s, LP mean %.3f s, max %.3f s, total %.1f s",
                    length(t), report.n_workers == 0 ? "this process" : "$(report.n_workers) workers", report.n_cuts, maximum(x.rows for x in r),

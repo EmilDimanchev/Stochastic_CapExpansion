@@ -41,7 +41,7 @@ cov_toy_settings(B; scale = 10.0) = Dict{String,Any}("Solver" => "HiGHS", "Risk 
     "Scaling factor cost" => scale, "Value-at-Risk percent" => 0.2, "Subproblems per scenario" => B, "Seed" => 3)
 
 const COV_CFG = Dict{String,Any}("Budget tolerance" => 1e-9, "Cut subset" => "all", "Directions" => 20, "Ranges" => true, "Bootstrap samples" => 200,
-                                "Separation tolerance" => 1e-6, "Max separation rounds" => 100)
+                                "Separation tolerance" => 1e-6, "Max separation rounds" => 100, "Direction space" => "capacity", "Regions" => nothing)
 
 # Every piece of the toy cost as a cut: U = P
 cov_all_pieces(tc::ToyCost, B) = CutBank([tc.a[g, :] for g in axes(tc.a, 1)], [Matrix(tc.c[g, :, :]') for g in axes(tc.a, 1)], B)
@@ -274,7 +274,7 @@ end
         # Verified plans centred at 0. Rows 1 and 2 reach the same outer plan, row 3 another one.
         # Row k of the ranking is direction k with sign +1, so its maximizer is column k of outer_x.
         directions = DataFrame(Rank = 1:3, Direction = 1:3, Sign = [1, 1, 1], relative_gap = [0.5, 0.4, 0.3])
-        report = (directions = directions, n_directions = 3, σ = [1.0, 1.0],
+        report = (directions = directions, n_directions = 3, space = (A = I, σ = [1.0, 1.0]),
                   verified = (X = [-1.0 1.0; -1.0 1.0],),
                   outer_x = [5.0 5.1 0.0 0 0 0; 0.0 0.2 5.0 0 0 0])
         @test guided_picks(report, 2) == (rows = [1, 3], skipped = 1, filled = 0)
@@ -389,7 +389,7 @@ if COVERAGE_TEST_INTEGRATION
                     budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => false),
                     run_settings = Dict("Summary name" => "cov", "MGA vectors" => 4),
                     cut_export_settings = Dict("Export cuts" => true, "Save raw copy" => false),
-                    coverage_settings = Dict("Coverage measure" => true, "Directions" => 30))
+                    coverage_settings = Dict("Coverage measure" => true, "Directions" => 30, "Direction space" => "capacity"))
             end
         end
         log = read(log_path, String)
@@ -410,7 +410,7 @@ if COVERAGE_TEST_INTEGRATION
         # Pruning only removes cuts, so U can only grow: outer ranges at least as wide, WC at most the run's.
         offline = coverage_from_files(folder, joinpath(summary_folder, "cut_archive_cov.h5"); settings = settings,
                                       outcomes_path = joinpath(summary_folder, "outcomes_cov.h5"), output_folder = mkpath(joinpath(out, "offline")),
-                                      coverage_settings = Dict("Directions" => 30))
+                                      coverage_settings = Dict("Directions" => 30, "Direction space" => "capacity"))
         @test isempty(offline.outside)
         @test all(offline.directions.h_inner .<= offline.directions.h_outer .+ 1e-6)
         live_ranges = Dict(r.Name => r for r in eachrow(ranges))
@@ -428,7 +428,7 @@ if COVERAGE_TEST_INTEGRATION
         # ε = 0: P(δ) itself. The MGA plans over δ drop out; the extreme anchors, exactly on δ, stay despite rounding
         strict = coverage_from_files(folder, joinpath(summary_folder, "cut_archive_cov.h5"); settings = settings,
                                      outcomes_path = joinpath(summary_folder, "outcomes_cov.h5"), output_folder = mkpath(joinpath(out, "strict")),
-                                     coverage_settings = Dict("Directions" => 30, "Budget tolerance" => 0.0))
+                                     coverage_settings = Dict("Directions" => 30, "Direction space" => "capacity", "Budget tolerance" => 0.0))
         println("  with ε = 0: WC $(round(strict.wc; digits = 4)) ± $(round(strict.wc_se; digits = 4)), " *
                 "largest gap $(round(strict.max_gap; digits = 3)) σ, $(size(strict.verified.X, 2)) verified")
         @test size(strict.verified.X, 2) < size(offline.verified.X, 2)
@@ -436,30 +436,42 @@ if COVERAGE_TEST_INTEGRATION
         @test isempty(strict.outside)
         @test mean(offline.lp_times) < 5
 
-        # Guided directions: rounds of 2 directions, then a coverage measurement, until 4 are solved
-        guided_log = joinpath(out, "guided.log")
-        guided_summary = mkpath(joinpath(out, "SummaryGuided"))
-        open(guided_log, "w") do io
-            with_logger(ConsoleLogger(io)) do
-                run_stochastic_exploration_risk_pareto(SPs, inputs, settings, joinpath(out, "PG"), guided_summary;
-                    budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => false),
-                    run_settings = Dict("Summary name" => "guided", "MGA vectors" => 4),
-                    coverage_settings = Dict("Coverage measure" => true, "Guided directions" => true, "Directions per round" => 2,
-                                             "Coverage target" => 0.0, "Directions" => 20))
+        # Guided directions: rounds of 2 directions, then a coverage measurement, until 4 are solved,
+        # over single capacities and over regional technology totals
+        for space in ("capacity", "region-family")
+            guided_log = joinpath(out, "guided_$space.log")
+            guided_summary = mkpath(joinpath(out, "SummaryGuided_$space"))
+            open(guided_log, "w") do io
+                with_logger(ConsoleLogger(io)) do
+                    run_stochastic_exploration_risk_pareto(SPs, inputs, settings, joinpath(out, "PG_$space"), guided_summary;
+                        budget_settings = Dict("Budget type" => "Transformed", "Tighten budget" => false),
+                        run_settings = Dict("Summary name" => "guided", "MGA vectors" => 4),
+                        coverage_settings = Dict("Coverage measure" => true, "Guided directions" => true, "Directions per round" => 2,
+                                                 "Coverage target" => 0.0, "Directions" => 20, "Direction space" => space))
+                end
             end
+            glog = read(guided_log, String)
+            rounds = [m.match for m in eachmatch(r"COVERAGE\| round[^\n]*", glog)]
+            foreach(r -> println("  ", r), rounds)
+            @test length(rounds) == 2
+            # The trend: candidates at each round (0 and 2 solved), held-out at the start and the end (Evaluation every 10)
+            trend = CSV.read(joinpath(guided_summary, "Coverage_trend.csv"), DataFrame)
+            foreach(r -> println("  trend: $(r.Set) after $(r.Directions_solved): WC $(round(r.WC; digits = 4)) ± $(round(r.WC_se; digits = 4))"), eachrow(trend))
+            @test trend[trend.Set .== "candidates", :Directions_solved] == [0, 2]
+            @test trend[trend.Set .== "held-out", :Directions_solved] == [0, 4]
+            # Guiding by totals also tracks WC over single capacities, in the trend and after the final measure
+            @test trend[trend.Set .== "held-out, capacity", :Directions_solved] == (space == "capacity" ? [] : [0, 4])
+            @test occursin("held-out, capacity, at the end", glog) == (space == "region-family")
+            @test !occursin("Coverage measure failed", glog)
+            groups = CSV.read(joinpath(guided_summary, "Coverage_groups.csv"), DataFrame)
+            directions = CSV.read(joinpath(guided_summary, "Coverage_directions.csv"), DataFrame)
+            for g in groupby(groups, :Group), row in eachrow(directions)      # one weight per group
+                @test length(unique(round.([row["n_" * c] for c in g.Capacity]; sigdigits = 10))) == 1
+            end
+            @test all(0 .< trend.WC .<= 1)
+            summary = CSV.read(joinpath(guided_summary, "Summary_guided.csv"), DataFrame)
+            @test all(i -> any(==("Random_$i"), string.(summary.Index)), 1:4)
+            @test occursin("COVERAGE| budget", glog)
         end
-        glog = read(guided_log, String)
-        rounds = [m.match for m in eachmatch(r"COVERAGE\| round[^\n]*", glog)]
-        foreach(r -> println("  ", r), rounds)
-        @test length(rounds) == 2
-        # The trend: candidates at each round (0 and 2 solved), held-out at the start and the end (Evaluation every 10)
-        trend = CSV.read(joinpath(guided_summary, "Coverage_trend.csv"), DataFrame)
-        foreach(r -> println("  trend: $(r.Set) after $(r.Directions_solved): WC $(round(r.WC; digits = 4)) ± $(round(r.WC_se; digits = 4))"), eachrow(trend))
-        @test trend[trend.Set .== "candidates", :Directions_solved] == [0, 2]
-        @test trend[trend.Set .== "held-out", :Directions_solved] == [0, 4]
-        @test all(0 .< trend.WC .<= 1)
-        summary = CSV.read(joinpath(guided_summary, "Summary_guided.csv"), DataFrame)
-        @test all(i -> any(==("Random_$i"), string.(summary.Index)), 1:4)
-        @test occursin("COVERAGE| budget", glog)
     end
 end
