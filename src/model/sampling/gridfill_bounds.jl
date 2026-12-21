@@ -94,6 +94,28 @@ end
 # mappings until they drop their references and collect.
 release!(sb::SharedCutBank) = (finalize(sb.a); finalize(sb.G); nothing)
 
+# f(shared) with `cuts` (only cuts keep[g] of each group g, when given) in one shared-memory copy for
+# `pids`, released afterwards whether f returns or throws. f stores what the workers keep on the bank
+# (GridFill's context, the coverage LPs) and clears it before returning, so release_freed_memory! can
+# have every process drop its mapping of the segment and return the freed pages.
+function with_shared_cut_bank(f, cuts::CutBank, pids::AbstractVector{<:Integer}; keep = nothing)
+    shared = keep === nothing ? SharedCutBank(cuts, pids) : SharedCutBank(cuts, keep, pids)
+    try
+        return f(shared)
+    finally
+        release!(shared)
+        release_freed_memory!()    # blocking: every worker drops its references and returns freed pages
+    end
+end
+
+# f(args...) on every process in `pids` at once, returning when all are done
+function on_each_process(f, pids::AbstractVector{<:Integer}, args...)
+    @sync for pid in pids
+        @async remotecall_wait(f, pid, args...)
+    end
+    return nothing
+end
+
 # The cut of group g from a solve at fs.x: intercept θ_g(x_j) − gᵀx_j and slope g = βb[:, g]
 function solve_cut(fs, g::Integer)
     grad = fs.βb[:, g]
@@ -124,7 +146,7 @@ end
 function pool_optimality_cuts(pool, MP::Model, settings::Dict; slopes::Bool = true)
     scale = settings["Scaling factor cost"]
     alpha = MP[:alpha]
-    xvars = vcat(vec(collect(MP[:x])), vec(collect(MP[:x_line])))
+    xvars = capacity_variables(MP)
     scen_of = Dict(alpha[I] => li for (li, I) in enumerate(CartesianIndices(size(alpha))))   # (s,f,k,b) column-major, same as θb
     pos_of = Dict(v => i for (i, v) in enumerate(xvars))
     d = length(xvars)
@@ -296,9 +318,27 @@ function group_cut_values(cb::CutBank, X::AbstractMatrix)
     return l
 end
 
+# Each group's best cut at the single point x: (index, value) per group, (0, −Inf) for a group without
+# cuts. The one-point case of group_cut_values plus active_cut_indices in one matrix-vector product per
+# group: with X a d × 1 matrix those go through the matrix-matrix path and take ~3× as long, and asking
+# for the index separately repeats the product (tests/coverage_tests.jl, "best cuts at one point").
+function group_best_cuts(cb::CutBank, x::AbstractVector)
+    best = Vector{Tuple{Int, Float64}}(undef, length(cb.a))
+    for g in eachindex(cb.a)
+        if isempty(cb.a[g])
+            best[g] = (0, -Inf)
+        else
+            v, j = findmax(cb.a[g] .+ cb.G[g]' * x)
+            best[g] = (j, v)
+        end
+    end
+    return best
+end
+
 # Per-scenario floor at each column of X: S × m, the sum over a scenario's blocks of each block's
-# best cut. −Inf where any block of the scenario has no cut.
-cut_values(cb::CutBank, X::AbstractMatrix) = sum_over_blocks(group_cut_values(cb, X), cb.n_blocks)
+# best cut. −Inf where any block of the scenario has no cut. at_least: a floor on each block's value
+# before the sum (0 for the master's cut model, where alpha >= 0; see coverage.jl).
+cut_values(cb::CutBank, X::AbstractMatrix; at_least::Real = -Inf) = sum_over_blocks(max.(at_least, group_cut_values(cb, X)), cb.n_blocks)
 
 # Per-group values (S·B × m, groups g = s + (b−1)·S) summed over each scenario's blocks: S × m
 sum_over_blocks(l::AbstractMatrix, n_blocks::Integer) =

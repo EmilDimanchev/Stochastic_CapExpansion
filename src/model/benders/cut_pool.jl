@@ -122,12 +122,15 @@ Archive / restore (private)
 # Adds the rows f >= b to MP in one call, under `names`, and returns name => ConstraintRef. Same rows as
 # @constraint would add, without building a JuMP expression for each: at 16 zones a cut has 374 terms
 # and a run moves tens of millions of cuts in and out of the master, where that took ~70 times as
-# long (tests/cut_bookkeeping_benchmark.jl).
-function add_cut_rows!(MP::Model, functions::Vector{MOI.ScalarAffineFunction{Float64}}, rhs::Vector{Float64}, names::Vector{String})
-    isempty(names) && return Dict{String, ConstraintRef}()
+# long (tests/cut_bookkeeping_benchmark.jl). names = nothing: unnamed rows that nothing tracks (the
+# coverage LPs' cuts, see add_coverage_cuts!), and nothing is returned.
+function add_cut_rows!(MP::Model, functions::Vector{MOI.ScalarAffineFunction{Float64}}, rhs::Vector{Float64},
+                       names::Union{Vector{String}, Nothing})
+    isempty(functions) && return names === nothing ? nothing : Dict{String, ConstraintRef}()
     solver = backend(MP)
     indices = MOI.add_constraints(solver, functions, MOI.GreaterThan.(rhs))
     MP.is_model_dirty = true        # as JuMP's add_constraint does: the last solution no longer belongs to this model
+    names === nothing && return nothing
     for (i, n) in zip(indices, names)
         MOI.set(solver, MOI.ConstraintName(), i, n)
     end
@@ -144,7 +147,7 @@ end
 # Ties the pool to the master its cuts belong to: which of MP's variables is which row of the archive
 function _use_master!(pool::CutPool, MP::Model)
     isempty(pool.alpha_vars) || return pool
-    pool.x_vars = vcat(vec(collect(MP[:x])), vec(collect(MP[:x_line])))
+    pool.x_vars = capacity_variables(MP)
     pool.alpha_vars = vec(collect(MP[:alpha]))
     pool.position = Dict(index(v) => i for (i, v) in enumerate(vcat(pool.x_vars, pool.alpha_vars)))
     return pool
