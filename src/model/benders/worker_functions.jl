@@ -214,7 +214,7 @@ function build_all_subproblems(inputs, settings)
         if settings["Parallel flag"] && nworkers() == 0
             @warn("Parallel flag is true but no distributed workers are available. Falling back to serial subproblem build.")
         elseif (S == 1 && F == 1 && K == 1)
-            @info("One Scenario selected, building its $(B) time block(s) on main process")
+            log_detail("One scenario selected, building its $(B) time block(s) on this process")
         end
         models = [build_subproblem(inputs, settings, [s,f,k]; hours = blocks[b]) for s in 1:S, f in 1:F, k in 1:K, b in 1:B]
         return SubproblemSet((S, F, K, B), models)
@@ -751,7 +751,7 @@ function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vec
         minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
 
     on_workers(SPs) && return only(run_subproblems_batch(SPs, inputs, settings, [capacity], [capacity_line]; minimal_payload = minimal_payload))
-    scenario_dims(SPs) == (1, 1, 1) && @info("One scenario loaded, running on main process")
+    scenario_dims(SPs) == (1, 1, 1) && log_detail("One scenario loaded, running on this process")
     set_capacity_parameters!(SPs, capacity, capacity_line)
     return merge_block_results([run_subproblem(SP, inputs, settings; minimal_payload = minimal_payload) for SP in SPs.models])
 end
