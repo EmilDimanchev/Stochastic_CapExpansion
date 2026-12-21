@@ -18,4 +18,6 @@ Workers: 64
 Solver: "Gurobi"
 Log style: "della"
 "Master problem settings":
-  Threads: 32
+  Threads: 32 # the main process: anchors, and everything else outside MGA
+  "MGA masters": 2 # 1.65x faster MGA than one master, same plan quality (jobs 20047960/20047961, Dec 18, 2026)
+  "Threads per MGA master": 8 # the job needs 64 workers + 2 x 8 = 80 cores
