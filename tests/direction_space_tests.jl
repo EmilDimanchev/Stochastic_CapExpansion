@@ -135,9 +135,27 @@ end
         @test_throws ErrorException direction_space(inputs, cfg, zeros(n + 2, 3))
         @test_throws ErrorException direction_space(inputs, merge(cfg, Dict("Direction space" => "zone")), X)
 
-        # Single capacities, as before grouping: the same directions as random_directions of the spread
+        # Single capacities: every one that can change has a weight, also those the anchors agree on
         single = direction_space(inputs, merge(cfg, Dict("Direction space" => "capacity")), X)
-        @test random_directions(single, 4, Xoshiro(2)) == random_directions(anchor_spread(X), 4, Xoshiro(2))
+        can_change = variable_capacities(inputs)
+        @test (single.σ .> 0) == can_change
+        @test single.σ[1] == 40 && single.σ[7] == 10 && single.σ[n + 1] == 6      # their own spreads
+        @test single.σ[2] == 25                                               # the median of the resources' spreads
+        D = random_directions(single, 4, Xoshiro(2))
+        @test all((D[r, :] .!= 0) == fill(can_change[r], 4) for r in axes(D, 1))
+    end
+
+    @testset "Scales: own spread, else the median of its kind up to its reach, else 0" begin
+        is_line, wide = [false, false, false, false, true, true], fill(1000.0, 6)
+        @test direction_scales([40.0, 0.0, 0.0, 10.0, 0.0, 6.0], [1000.0, 1000, 0, 1000, 1000, 1000], is_line) == [40, 25, 0, 10, 6, 6]
+        # A spread left by the solve tolerance isn't a scale: just above 0 gives (nearly) the same as 0
+        noisy = direction_scales([4000.0, 32.0, 3000.0, 2000.0, 0.0, 600.0], wide .* 1000, is_line)
+        @test noisy[2] == median([4000, 32, 3000, 2000]) && noisy[[1, 3, 4]] == [4000, 3000, 2000]
+        # A small fleet: its reach, not the median; its own spread when that is a fair part of its reach
+        @test direction_scales([4000.0, 0.0, 30.0], [1e5, 50.0, 50.0], falses(3)) == [4000, 50, 30]
+        # No line has a spread: the median over everything that has one
+        @test direction_scales([40.0, 10.0, 0.0], fill(1000.0, 3), [false, false, true]) == [40, 10, 25]
+        @test_throws ErrorException direction_scales([0.0, 40.0], [1.0, 0.0], [false, false])
     end
 
     @testset "Guided picks compare aims in group totals" begin

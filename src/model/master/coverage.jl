@@ -42,7 +42,8 @@ What the report holds (coverage_report):
 
 Scaled coordinates: z = (x − x̄)/σ, with σ_r the spread of capacity r across the anchor plans (as in
 direction_queues). A unit direction ν in z is n = ν./σ in x; x̄ cancels from every width and gap, so
-it is never needed. Capacities with σ_r = 0 get no weight in the random directions. With "Direction space"
+it is never needed. A capacity that can change but is (nearly) the same in every anchor plan takes a
+typical spread instead (direction_scales); one that can't change gets no weight. With "Direction space"
 "region-family" the coordinates are regional technology totals instead of single capacities
 (direction_space.jl); everything above holds with those totals in place of the capacities.
 

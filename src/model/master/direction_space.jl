@@ -136,8 +136,9 @@ function direction_family(tech::AbstractString)
     return family == "other" ? t : family
 end
 
-# Which capacities can change: not a resource with equal bounds, nor a line that can't be expanded
-variable_capacities(inputs::Dict) = vcat(inputs["Capacity upper bounds"] .> inputs["Capacity lower bounds"], inputs["Max expansion"] .> 0)
+# How many MW each capacity can change by: 0 for a resource with equal bounds or a line that can't be expanded
+capacity_reach(inputs::Dict) = Float64.(vcat(max.(inputs["Capacity upper bounds"] .- inputs["Capacity lower bounds"], 0), inputs["Max expansion"]))
+variable_capacities(inputs::Dict) = capacity_reach(inputs) .> 0
 
 """
     region_family_groups(inputs, region)
@@ -162,32 +163,53 @@ end
 # Spread of each row over the anchor plans (one per column): the scale of the directions
 anchor_spread(X_anchor::AbstractMatrix) = vec(maximum(X_anchor; dims = 2) .- minimum(X_anchor; dims = 2))
 
-# A group whose total is within this many MW in every anchor plan has no usable scale of its own
+# Spreads up to this many MW are left out of the typical spread (the master's capacities have a small floor)
 const SPREAD_ZERO_MW = 1.0
+# A spread below this share of the fallback scale counts as no spread (direction_scales)
+const SPREAD_MIN_SHARE = 0.1
+
+"""
+    direction_scales(spread, reach, is_line)
+
+The scale σ of each capacity or group: its spread over the anchor plans, or a fallback when it is (nearly)
+the same in all of them. `reach`: how much it can change at all, upper less lower bound; 0 gives σ = 0.
+
+The anchors agreeing doesn't mean a capacity can't vary: with a zero scale it would get no weight, so no
+guided solve would push it and WC would leave it out. The fallback is the median spread of its kind
+(resources or lines), but at most its reach, so a small fleet isn't scaled as if it were a large one.
+
+"Nearly" is relative (SPREAD_MIN_SHARE) because anchors are only solved to a tolerance. On the 2-zone case
+the battery spread was 0 in two runs and 32 MW in a third. Taken as a scale, 32 MW made the battery's
+width hundreds of σ, and it alone decided WC and the guided picks.
+"""
+function direction_scales(spread::AbstractVector, reach::AbstractVector, is_line::AbstractVector{Bool})
+    varies = (reach .> 0) .& (spread .> SPREAD_ZERO_MW)
+    any(varies) || error("direction_scales: nothing that can change differs between the anchor plans, so there is no scale to sample in.")
+    return map(eachindex(spread)) do g
+        reach[g] > 0 || return 0.0
+        alike = varies .& (is_line .== is_line[g])
+        fallback = min(median(spread[any(alike) ? alike : varies]), reach[g])
+        return Float64(spread[g] > SPREAD_MIN_SHARE * fallback ? spread[g] : fallback)
+    end
+end
 
 """
     direction_space(inputs, cfg, X_anchor)
 
-The space of `cfg` ("Coverage settings"), scaled by the anchor plans `X_anchor` (d × n).
-
-A group that is the same in every anchor plan (often one that no anchor builds) takes the median spread
-of the groups of its kind, resources or lines. Without that it would get no weight, and no guided solve
-would ever try it. In the "capacity" space such capacities keep a zero weight.
+The space of `cfg` ("Coverage settings"), scaled by the anchor plans `X_anchor` (d × n; direction_scales).
 """
 function direction_space(inputs::Dict, cfg::AbstractDict, X_anchor::AbstractMatrix)
     kind = cfg["Direction space"]
-    kind == "capacity" && return (kind = kind, names = capacity_variable_names(inputs), A = I, σ = anchor_spread(X_anchor))
-    kind == "region-family" || error("Coverage settings: unknown \"Direction space\" $(repr(kind)). Use \"region-family\" or \"capacity\".")
-    names, A = region_family_groups(inputs, network_regions(zone_links(inputs); regions = cfg["Regions"]))
-    σ = anchor_spread(A' * X_anchor)
-    spread = σ .> SPREAD_ZERO_MW
-    any(spread) || error("direction_space: no group's total differs between the anchor plans, so there is no scale to sample in.")
-    is_line = startswith.(names, "line ")
-    for g in findall(.!spread)
-        alike = spread .& (is_line .== is_line[g])
-        σ[g] = median(σ[any(alike) ? alike : spread])
+    if kind == "capacity"
+        names, A = capacity_variable_names(inputs), I
+        is_line = eachindex(names) .> length(inputs["Resources"])
+    elseif kind == "region-family"
+        names, A = region_family_groups(inputs, network_regions(zone_links(inputs); regions = cfg["Regions"]))
+        is_line = startswith.(names, "line ")
+    else
+        error("Coverage settings: unknown \"Direction space\" $(repr(kind)). Use \"region-family\" or \"capacity\".")
     end
-    return (kind = kind, names = names, A = A, σ = σ)
+    return (kind = kind, names = names, A = A, σ = direction_scales(anchor_spread(A' * X_anchor), A' * capacity_reach(inputs), is_line))
 end
 
 # N directions over the capacities, one per column, with weights drawn in the space (random_directions of its σ)
@@ -195,7 +217,7 @@ random_directions(space::NamedTuple, N::Integer, rng::AbstractRNG) = space.A * r
 
 # The log line describing a space: its groups, and the zones of each region
 function describe_space(space::NamedTuple, inputs::Dict, cfg::AbstractDict)
-    space.kind == "capacity" && return "one weight per capacity ($(count(>(0), space.σ)) of $(length(space.σ)) differ between the anchors)"
+    space.kind == "capacity" && return "one weight per capacity that can change ($(count(>(0), space.σ)) of $(length(space.σ)))"
     region = network_regions(zone_links(inputs); regions = cfg["Regions"])
     return "$(length(space.names)) region-family groups | " * join(("R$r: z" * join(findall(==(r), region), ",") for r in 1:maximum(region)), " | ")
 end
