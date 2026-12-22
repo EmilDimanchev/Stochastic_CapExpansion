@@ -25,7 +25,7 @@ function with_capacity_rows(SP)
     for (v, l) in zip(b.flows, b.lines)
         delete_lower_bound(v)
         delete_upper_bound(v)
-        @constraint(SP, v <= (b.existing_lines[l] + SP[:x_line][l])*b.flow_factor)
+        @constraint(SP, v <= (b.existing_lines_back[l] + SP[:x_line][l])*b.flow_factor)
         @constraint(SP, v >= -(b.existing_lines[l] + SP[:x_line][l])*b.flow_factor)
     end
     return SP

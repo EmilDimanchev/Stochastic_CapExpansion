@@ -4,6 +4,12 @@ Builds the `inputs` dictionary from one input folder (see Convert_inputs.jl for 
 costs come from Technologies.csv and Fuels.csv, gas and demand scenarios from the distributions in
 settings.yaml, and weather scenarios from Weather_library.csv.
 
+Optional columns, which change nothing when absent:
+  Network.csv       Loss_fraction (share lost in transit); Existing_capacity_back (MW from the line's -1 zone to its
+                    +1 zone, where it differs from Existing_capacity)
+  Technologies.csv  Heat_rate_MMBtu_per_MWh_z<N> and Energy_limit_CF_z<N> (a zone's own value; blank uses the
+                    technology's), Capacity_LB_z<N>, Capacity_UB_z<N>, Capture_rate, Energy_limit_CF
+
 ==========#
 
 # Reads Weather_library.csv into arrays over the whole library: demand, wind and solar are
@@ -72,6 +78,13 @@ function technology_capacity_bounds(technologies, t::Int, z::Int)
     return Float64(lower), Float64(upper)
 end
 
+# Value of `column` for technology row `t` in zone `z`: its <column>_z<N> column where there is one with a value,
+# otherwise the technology-wide one.
+function technology_zone_value(technologies, column::AbstractString, t::Int, z::Int)
+    zonal = "$(column)_z$z" in names(technologies) ? technologies[t, "$(column)_z$z"] : missing
+    return coalesce(zonal, technologies[t, column])
+end
+
 function load_input_data(inputs_path, settings)
 
     # Collect data here
@@ -84,6 +97,11 @@ function load_input_data(inputs_path, settings)
     Z = length(zone_columns)
     inputs["Number of zones"] = Z
     inputs["Line capacities"] = Array(lines_input[:, "Existing_capacity"])
+    # Existing_capacity is MW from the line's +1 zone to its -1 zone. The other way can differ (optional column, blank or
+    # absent: the same).
+    inputs["Line capacities back"] = "Existing_capacity_back" in names(lines_input) ?
+        Float64.(coalesce.(lines_input[:, "Existing_capacity_back"], inputs["Line capacities"])) : copy(inputs["Line capacities"])
+    all(>=(0), inputs["Line capacities back"]) || error("Network.csv in $inputs_path: Existing_capacity_back can't be negative.")
     inputs["Max expansion"] = Array(lines_input[:, "Max_expansion"])
     inputs["CAPEX per MW"] = Array(lines_input[:, "CAPEX_per_MW"])
     inputs["Zone map"] = Array(lines_input[:, zone_columns])
@@ -176,19 +194,20 @@ function load_input_data(inputs_path, settings)
     # Capture_rate is optional: the share of a technology's fuel carbon that isn't emitted
     captured(row) = "Capture_rate" in names(technologies) ? coalesce(row.Capture_rate, 0.0) : 0.0
     carbon(row) = ismissing(row.Fuel) ? 0.0 : fuel_row(row.Fuel).Carbon_t_per_MMBtu * (1 - captured(row))
-    heat_rate(row) = ismissing(row.Heat_rate_MMBtu_per_MWh) ? 0.0 : row.Heat_rate_MMBtu_per_MWh
+    heat_rates = [Float64(coalesce(technology_zone_value(technologies, "Heat_rate_MMBtu_per_MWh", t, z), 0.0)) for (t, z) in offered]
 
     # $/MWh, G × F
-    inputs["Variable costs"] = [variable_cost(heat_rate(technologies[resource_technology[g], :]),
+    inputs["Variable costs"] = [variable_cost(heat_rates[g],
                                               fuel_price(technologies[resource_technology[g], :], price),
                                               technologies.Variable_OM_per_MWh[resource_technology[g]])
                                 for g in 1:G, price in gas_prices]
     # Energy_limit_CF is optional: the share of full-capacity energy a technology can produce in each
-    # representative period (see generation_energy_limit in the subproblem). Blank or 1 means no limit.
+    # representative period (see generation_energy_limit in the subproblem), by zone where Energy_limit_CF_z<N> has a
+    # value. Blank or 1 means no limit.
     inputs["Energy limit fractions"] = "Energy_limit_CF" in names(technologies) ?
-        Float64.(coalesce.(technologies.Energy_limit_CF[resource_technology], 1.0)) : ones(G)
+        [Float64(coalesce(technology_zone_value(technologies, "Energy_limit_CF", t, z), 1.0)) for (t, z) in offered] : ones(G)
     all(0 .< inputs["Energy limit fractions"] .<= 1) || error("Energy_limit_CF must be above 0 and at most 1.")
-    inputs["CO2 emission intensities"] = [emission_intensity(heat_rate(technologies[t, :]), carbon(technologies[t, :])) for t in resource_technology]
+    inputs["CO2 emission intensities"] = [emission_intensity(heat_rates[g], carbon(technologies[t, :])) for (g, t) in enumerate(resource_technology)]
 
     # $/MW-yr, generation rows first
     gen_investment = [annual_investment_cost(technologies.Capex_per_kW[t], technologies.Fixed_OM_per_kW_yr[t], technologies.Life_years[t], discount_rate;

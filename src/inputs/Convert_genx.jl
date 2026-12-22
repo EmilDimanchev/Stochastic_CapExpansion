@@ -57,6 +57,12 @@ const GENX_STORAGE_GROUPS = ("Battery", "Battery existing", "Pumped hydro")
 # Share of full-capacity energy available per representative period. Hydro's is the 2016-2025 mean of EIA's
 # fleet capacity factor (Electric Power Monthly, Table 6.07.B), which stands in for water and operating limits.
 const GENX_ENERGY_LIMITS = Dict("Hydro" => 0.38)
+# The same by region, where the region is known: annual hydro capacity factors of EPA Platform v6 (Table 3-8, EIA-923 data for
+# 2007-2016), averaged over each region's IPM regions by conventional hydro capacity (PowerGenome's hydro capacity by IPM
+# region less EIA-860 pumped storage).
+const GENX_REGION_ENERGY_LIMITS = Dict("Hydro" => Dict(
+    "CA" => 0.302, "ISNE" => 0.459, "MISC" => 0.561, "MISS" => 0.434, "MISW" => 0.562, "NWPP" => 0.430, "NYUP" => 0.633, "PJM" => 0.309,
+    "SOU" => 0.213, "SPP" => 0.329, "SRCA" => 0.200, "SRCE" => 0.364, "SRSG" => 0.294, "TRE" => 0.130, "WECCC" => 0.354))
 
 _genx_fuel(fuel::AbstractString) = begin
     token = last(split(fuel, "_"))
@@ -230,6 +236,7 @@ end
 # Technologies.csv and the hourly profiles it names, from the generator table
 function build_genx_technologies(generators, variability, zone_peaks, discount_rate; tier_limits = (1.0, 3.0))
     Z = length(zone_peaks)
+    region_limit(name, frame) = nrow(frame) == 0 ? missing : get(get(GENX_REGION_ENERGY_LIMITS, name, Dict()), first(frame.region), missing)
     rows = filter(r -> !ismissing(r.Group) && !(r.Group in GENX_STORAGE_GROUPS), generators)
     # Split wind and solar build options into cost tiers within each zone
     rows.Tier = fill(0, nrow(rows))
@@ -294,6 +301,8 @@ function build_genx_technologies(generators, variability, zone_peaks, discount_r
         for z in 1:Z
             row["Cost_multiplier_z$z"] = multiplier[z]
             is_offered = offered[z]
+            row["Heat_rate_MMBtu_per_MWh_z$z"] = ismissing(fuel) || !is_offered ? missing : _weighted_mean(zone_rows[z].Heat_Rate_MMBTU_per_MWh, weight(zone_rows[z]))
+            row["Energy_limit_CF_z$z"] = is_offered ? region_limit(name, zone_rows[z]) : missing
             must_stay = is_offered && first(zone_rows[z].New_Build) == -1
             total = is_offered ? sum(weight(zone_rows[z])) : 0.0
             row["Capacity_UB_z$z"] = is_offered ? min(total, GENX_UNLIMITED_MW) : missing
@@ -301,7 +310,8 @@ function build_genx_technologies(generators, variability, zone_peaks, discount_r
         end
         order = vcat(["Technology", "Capex_per_kW", "Fixed_OM_per_kW_yr", "Life_years", "Fuel", "Heat_rate_MMBtu_per_MWh", "Variable_OM_per_MWh",
                       "Capture_rate", "Energy_limit_CF", "Profile", "Forced_outage_rate", "Planned_outage_rate", "CES_eligible", "Contracted", "CRM_derate"],
-                     ["Cost_multiplier_z$z" for z in 1:Z], ["Capacity_LB_z$z" for z in 1:Z], ["Capacity_UB_z$z" for z in 1:Z])
+                     ["Cost_multiplier_z$z" for z in 1:Z], ["Capacity_LB_z$z" for z in 1:Z], ["Capacity_UB_z$z" for z in 1:Z],
+                     ["Heat_rate_MMBtu_per_MWh_z$z" for z in 1:Z], ["Energy_limit_CF_z$z" for z in 1:Z])
         technology_rows = vcat(technology_rows, DataFrame([key => [row[key]] for key in order]); cols = :union)
     end
 
@@ -362,6 +372,12 @@ function epa_line_loss(path)
     return any(in(GENX_WECC_REGIONS), ends) ? EPA_WECC_LOSS : EPA_OTHER_LOSS
 end
 
+# The case has one limit per line, which is IPM's from the first region to the second. These are IPM's the other way,
+# where it differs (firm transfer capability, summed over the IPM regions of each; table of PowerGenome).
+const IPM_CAPACITY_BACK = Dict("CA_to_NWPP" => 6800.0, "CA_to_SRSG" => 5289.0, "CA_to_WECCC" => 6020.0, "ISNE_to_NYUP" => 1750.0,
+                               "MISC_to_PJM" => 14827.0, "NWPP_to_WECCC" => 3550.0, "NYCW_to_NYUP" => 5740.0, "SOU_to_SRCE" => 3196.0,
+                               "SRSG_to_WECCC" => 5999.0)
+
 function _genx_network(old_network, Z)
     table = DataFrame(Lines = old_network.Network_Lines)
     for z in 1:Z
@@ -372,6 +388,8 @@ function _genx_network(old_network, Z)
     table.CAPEX_per_MW = Float64.(old_network.Line_Reinforcement_Cost_per_MWyr) # already annual, as the master problem expects
     if "transmission_path_name" in names(old_network)
         table.Loss_fraction = epa_line_loss.(old_network.transmission_path_name)
+        # Existing_capacity is from the +1 zone (the path's first region) to the -1 zone
+        table.Existing_capacity_back = [get(IPM_CAPACITY_BACK, path, capacity) for (path, capacity) in zip(old_network.transmission_path_name, table.Existing_capacity)]
     end
     return table
 end
@@ -416,7 +434,7 @@ function _write_genx_notes(new_folder, source, rep_weeks, weather_years, scores,
         - New batteries are fixed at 4 hours (the case allowed 1 to 10), with energy costs included. CRM penalty is the repo's 5000.
 
         ## Kept from the case
-        Annual investment and fixed O&M by zone, heat rates and variable O&M (capacity-weighted across zones per technology), existing fleets, build limits, transmission, demand, availability profiles, NSE costs, CRM margins (flag off, as in the case).
+        Annual investment and fixed O&M by zone, heat rates by zone, variable O&M (capacity-weighted across zones per technology), existing fleets, build limits, transmission, demand, availability profiles, NSE costs, CRM margins (flag off, as in the case).
 
         ## Availability repaired
         The source has wind, solar and distributed resources at exactly 1.0 in every hour, most of them absent from the top-level Generators_variability.csv. These $(nrow(repairs)) resources ($(repair_counts)) now use the mean of real profiles in their zone, and $(borrowed) of them, with none in the zone, use a mean across zones. Fixed offshore mostly borrows floating offshore profiles, since few fixed clusters have real ones. `Availability_repairs.csv` lists each one. They're estimates, and wind and solar tiers are ranked on the repaired values.
@@ -424,10 +442,16 @@ function _write_genx_notes(new_folder, source, rep_weeks, weather_years, scores,
         Distributed generation is assumed to be solar and uses its zone's new-build solar profile.
 
         ## Hydro limits
-        The source has hydro flat at 1.0. It's now capped at 80% of capacity in any hour (fleet availability, ORNL/DOE U.S. Hydropower Market Report, 2023 edition) and at 38% of full-capacity energy in each representative week (2016-2025 mean capacity factor, EIA Electric Power Monthly Table 6.07.B). The same values apply to every zone and season, and to conventional and small hydro alike, so this has no seasonal or regional shape. The energy limit uses a dispatch result as a stand-in for water and operating limits.
+        The source has hydro flat at 1.0. It's now capped at 80% of capacity in any hour (fleet availability, ORNL/DOE U.S. Hydropower Market Report, 2023 edition) and at its region's annual capacity factor in each representative week: EPA Platform v6 Table 3-8, 13% (ERCOT) to 63% (upstate New York), weighted by conventional hydro capacity where a zone holds several IPM regions (`GENX_REGION_ENERGY_LIMITS`). Regions not listed there use the national 38% (2016-2025 mean, EIA Electric Power Monthly Table 6.07.B). The same value applies all year, and to conventional and small hydro alike, so this has no seasonal shape. The energy limit uses a dispatch result as a stand-in for water and operating limits.
 
         ## Line losses
         `Loss_fraction` in Network.csv is EPA Platform v6's average loss between regions (section 3.3.4): 2.8% in WECC and 2.4% elsewhere. EPA gives none for ties between interconnects, so ties to WECC use 2.8% and SPP-ERCOT 2.4%. The case's own Line_Loss_Percentage (4-16%) isn't used, because it appears to include losses inside each region too. A line whose region names aren't recognized has no losses.
+
+        ## Line limits by direction
+        `Existing_capacity` in Network.csv is the case's limit, from a line's +1 zone to its -1 zone. `Existing_capacity_back` is IPM's limit the other way, which differs on nine lines (`IPM_CAPACITY_BACK`), most of all upstate New York to New York City (5,740 MW against 2,489 MW). Expansion adds the same MW both ways.
+
+        ## Calendar
+        The case's 52 weeks are in the order its clustering chose them, not calendar order. Its top-level Representative_Period.csv gives each one's calendar week. In that order, daylight follows the year (longest day in mid-June) and Thanksgiving falls on November 22, so the data is 2012 from Sunday, January 1. `Representative_weeks.csv` lists the dates of every representative week. Synthetic years draw each week from within three places of itself in the case's order, so those draws come from any season, not the same time of year.
 
         ## Not represented
         - Dropped resources: $(join(dropped, ", ")).
@@ -470,7 +494,9 @@ function convert_genx_case(genx_folder::AbstractString, new_folder::AbstractStri
     dropped = sort(unique(generators.technology[ismissing.(generators.Group)]))
 
     # The time-domain-reduced files are what GenX ran, and can hold resources the top-level ones lack.
-    # They're only usable here if the periods are still in calendar order, since years resample nearby weeks.
+    # They're only usable here if every period is there once, which this checks. It can't tell calendar order: the 16-zone case
+    # passes, but its weeks were already in clustering order (see "Calendar" in its Conversion_notes.md), so the "nearby"
+    # weeks its synthetic years draw from are not nearby in the year.
     tdr = joinpath(genx_folder, "TDR_Results")
     time_folder = isdir(tdr) ? joinpath("TDR_Results") : ""
     if isdir(tdr)
