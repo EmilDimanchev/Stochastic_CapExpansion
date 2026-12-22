@@ -8,6 +8,7 @@ module Stochastic_CapExpansion
     # them. Otherwise the order is by folder, then alphabetical. A new file has to be added here.
     const SOURCE_FILES = [
         "inputs/Convert_genx.jl",
+        "inputs/Convert_powergenome.jl",
         "inputs/Convert_inputs.jl",
         "inputs/Load_inputs.jl",
         "inputs/cost_construction.jl",
