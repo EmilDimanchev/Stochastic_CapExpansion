@@ -17,7 +17,7 @@ It must use the same weather years, in the same order, as PowerGenome's profiles
 Annual costs come from capital cost with this file's lives and the settings' Discount rate, never from PowerGenome's
 own annual costs, which assume 20 years.
 
-Scenarios.csv is written by whoever draws the scenarios. Until then the case gets a stand-in with one scenario per weather
+Scenarios.csv is drawn afterwards, by write_joint_scenarios (Draw_scenarios.jl). Until then the case gets a stand-in with one scenario per weather
 year, all at median demand and gas price and labelled Median_<year>. A Scenarios.csv with other labels is never replaced.
 
 ==========#
@@ -74,6 +74,10 @@ function demand_blend_weights(level::Real, totals::AbstractVector)
     weights[j] = 1 - weights[j+1]
     return weights
 end
+
+# Each zone's fixed difference from Henry Hub, 2025$/MMBtu: AEO 2026 regional prices for 2045. Zones not listed are at Henry Hub.
+const GAS_DIFFERENCES_2045 = Dict("NYCW" => -1.1, "NYUP" => -1.1, "PJM" => -0.8, "ISNE" => -0.7, "SOU" => 0.4, "NWPP" => 0.4, "WECCC" => 0.4,
+                                  "SRCA" => 0.6, "CA" => 0.8, "SRSG" => 1.1)
 
 # Scenarios.csv with one scenario per weather year at median demand and gas price
 function median_scenarios(zones, pathways, years, gas_median, gas_differences)
@@ -255,7 +259,7 @@ end
 
 Writes the 2045 case to `new_folder` (see the top of this file). Keywords, all in 2025 dollars: `discount_rate`, `life`,
 `battery_life`, `battery_hours`, `battery_credit` (share of capital cost), `capture_credit` and `storage_cost_per_t` (\$ per tonne
-of CO2 captured), `gas_median`, `gas_differences` (by region, for the stand-in scenarios only), `fuels`, `inflation` (from the
+of CO2 captured), `gas_median`, `gas_differences` (by region, for the stand-in scenarios; Draw_scenarios.jl uses the same ones), `fuels`, `inflation` (from the
 reference case's 2020 dollars), `rep_weeks`, `reference_folder` and `overwrite`.
 """
 function convert_powergenome_case(powergenome_folder::AbstractString, demand_folder::AbstractString, new_folder::AbstractString;
@@ -267,8 +271,7 @@ function convert_powergenome_case(powergenome_folder::AbstractString, demand_fol
                                   fuels = DataFrame(Fuel = ["Gas", "Coal", "Uranium", "Oil", "Biomass"], Carbon_t_per_MMBtu = [0.053, 0.095, 0.0, 0.073, 0.0],
                                                     Price_per_MMBtu = [missing, 2.47, 0.49, 22.74, round(5.0 * inflation, digits = 2)]),
                                   gas_median = 5.0,
-                                  gas_differences = Dict("NYCW" => -1.1, "NYUP" => -1.1, "PJM" => -0.8, "ISNE" => -0.7, "SOU" => 0.4, "NWPP" => 0.4, "WECCC" => 0.4,
-                                                         "SRCA" => 0.6, "CA" => 0.8, "SRSG" => 1.1),
+                                  gas_differences = GAS_DIFFERENCES_2045,
                                   overwrite::Bool = false)
     if isdir(new_folder) && !isempty(readdir(new_folder))
         overwrite || error("$new_folder already has files. Pass overwrite = true to replace them.")

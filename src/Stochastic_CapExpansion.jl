@@ -9,6 +9,7 @@ module Stochastic_CapExpansion
     const SOURCE_FILES = [
         "inputs/Convert_genx.jl",
         "inputs/Convert_powergenome.jl",
+        "inputs/Draw_scenarios.jl",
         "inputs/Convert_inputs.jl",
         "inputs/Load_inputs.jl",
         "inputs/cost_construction.jl",
