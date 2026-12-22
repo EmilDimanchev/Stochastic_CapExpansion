@@ -32,7 +32,7 @@ _matrix_nonzeros(model) = count(!iszero, JuMP.lp_matrix_data(model).A)
 function _capacity_limit_size(SP)
     bounds = SP.ext[:Capacity_bounds]
     n_limits = length(SP[:g]) + (haskey(SP, :e) ? 3*length(SP[:e]) : 0)
-    n_flow_rows = 2*length(bounds.flows)
+    n_flow_rows = 2*length(bounds.flows) + length(bounds.one_way)   # a line with losses has a variable per direction
     return (rows = n_limits + n_flow_rows, nonzeros = n_limits + length(bounds.variables) + 2*n_flow_rows)
 end
 

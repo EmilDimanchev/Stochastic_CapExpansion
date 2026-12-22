@@ -251,6 +251,10 @@ struct CapacityBounds
     lines::Vector{Int}
     flow_upper::Vector{UpperBoundIndex}
     flow_lower::Vector{LowerBoundIndex}
+    # Flows on lines with losses have one variable per direction: 0 <= one_way[i] <= the same limit
+    one_way::Vector{VariableRef}
+    one_way_lines::Vector{Int}
+    one_way_upper::Vector{UpperBoundIndex}
     existing_lines::Vector{Float64}   # MW
     flow_factor::Float64
     # Capacities the bounds are set to now (MW), so a solve only touches those that changed
@@ -258,15 +262,38 @@ struct CapacityBounds
     capacity_line::Vector{Float64}
 end
 
-# `limits` has one (variable, factor, resource) per limit; `flow` is T × L, or nothing with one zone. Every
-# variable must already have its bounds, at zero.
-function CapacityBounds(limits::Vector, flow, existing_lines, flow_factor, n_resources)
+# `limits` has one (variable, factor, resource) per limit; `flow` is T × L, or nothing with one zone; `reverse_flow`
+# is T × the lines with losses (`lossy_lines`). Every variable must already have its bounds, at zero.
+function CapacityBounds(limits::Vector, flow, reverse_flow, lossy_lines, existing_lines, flow_factor, n_resources)
     variables = VariableRef[l[1] for l in limits]
-    flows = flow === nothing ? VariableRef[] : vec(flow)
-    lines = flow === nothing ? Int[] : [l for l in axes(flow, 2) for _ in axes(flow, 1)]
+    two_way_lines = flow === nothing ? Int[] : setdiff(axes(flow, 2), lossy_lines)
+    flows = flow === nothing ? VariableRef[] : vec(flow[:, two_way_lines])
+    lines = flow === nothing ? Int[] : [l for l in two_way_lines for _ in axes(flow, 1)]
+    one_way = isempty(lossy_lines) ? VariableRef[] : vcat(vec(flow[:, lossy_lines]), vec(reverse_flow))
+    one_way_lines = isempty(lossy_lines) ? Int[] : repeat([l for l in lossy_lines for _ in axes(flow, 1)], 2)
     return CapacityBounds(variables, [l[2] for l in limits], [l[3] for l in limits], index.(UpperBoundRef.(variables)),
                           flows, lines, index.(UpperBoundRef.(flows)), index.(LowerBoundRef.(flows)),
+                          one_way, one_way_lines, index.(UpperBoundRef.(one_way)),
                           existing_lines, flow_factor, fill(NaN, n_resources), fill(NaN, length(existing_lines)))
+end
+
+# What each zone receives per MW sent over each line (line × zone): `forward` for flow into the line's +1 zone,
+# `reverse` for flow into its -1 zone. The sending zone gives up 1 and the receiving zone gets 1 - loss. Without
+# losses, forward is the zone map.
+function line_import_factors(zone_map, losses)
+    received = zone_map .* (1 .- losses)
+    forward = ifelse.(zone_map .> 0, received, float.(zone_map))
+    reverse = ifelse.(zone_map .< 0, .-received, .-float.(zone_map))
+    return forward, reverse
+end
+
+# Net MW each zone receives over the lines, hour × zone, from a solved subproblem (scaled like the flows)
+function net_line_imports(ED::Model, inputs)
+    forward, reverse = line_import_factors(inputs["Zone map"], inputs["Line losses"])
+    lossy_lines = findall(>(0), inputs["Line losses"])
+    imports = value.(ED[:flow]) * forward
+    isempty(lossy_lines) || (imports += value.(ED[:reverse_flow]) * reverse[lossy_lines, :])
+    return imports
 end
 
 # The SP works on hours (a whole number of representative periods, see subproblem_blocks), indexed
@@ -348,6 +375,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     zone_map = inputs["Zone map"]
     res_zone_map = inputs["Resource zone map"]
     line_capacity_existing = inputs["Line capacities"] # MW, in place before any expansion
+    forward_factors, reverse_factors = line_import_factors(zone_map, inputs["Line losses"])
 
     # ~~~
     # Build model
@@ -441,7 +469,19 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     @constraint(ED, generation_energy_limit[r in findall(<(1.0), energy_fractions), i in 1:n_periods],
         sum(g[r,t] for t in period_hours[i]) <= energy_fractions[r]*length(period_hours[i])*x[r])
     if Z > 1
-        @variable(ED, 0 <= flow[t in 1:T, l in 1:L] <= 0) # either sign, within the line's capacity
+        # Within the line's capacity. Either sign on a lossless line; a line with losses has flow >= 0 into its
+        # +1 zone and reverse_flow >= 0 into its -1 zone, since the receiving end gets less than was sent. Using
+        # both at once only wastes energy, so no binary is needed.
+        lossy_lines = findall(>(0), inputs["Line losses"])
+        @variable(ED, 0 <= flow[t in 1:T, l in 1:L] <= 0)
+        @variable(ED, 0 <= reverse_flow[t in 1:T, i in 1:length(lossy_lines)] <= 0)
+        lossy_position = Dict(l => i for (i, l) in enumerate(lossy_lines))
+        function add_line_imports!(expression, t, z)
+            for l in zone_lines[z]
+                add_to_expression!(expression, forward_factors[l,z], flow[t,l])
+                haskey(lossy_position, l) && add_to_expression!(expression, reverse_factors[l,z], reverse_flow[t,lossy_position[l]])
+            end
+        end
     end
 
     # Limits on each variable: generation by capacity × availability, storage power by capacity, state of
@@ -450,7 +490,8 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     if storage_flag
         append!(limits, [(v[o,t], factor, G+o) for o in 1:O for (v, factor) in ((e, 1/N[o]), (z_ch, 1.0), (z_dch, 1.0)) for t in 1:T])
     end
-    ED.ext[:Capacity_bounds] = CapacityBounds(limits, Z > 1 ? flow : nothing, Vector{Float64}(line_capacity_existing), 1/scaling_factor_demand, R)
+    ED.ext[:Capacity_bounds] = CapacityBounds(limits, Z > 1 ? flow : nothing, Z > 1 ? reverse_flow : nothing, Z > 1 ? lossy_lines : Int[],
+                                              Vector{Float64}(line_capacity_existing), 1/scaling_factor_demand, R)
     set_capacity_bounds!(ED, zeros(R), zeros(L))
 
     # Power balance constraint
@@ -466,9 +507,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
             end
         end
         if Z > 1
-            for l in zone_lines[z]
-                add_to_expression!(supply[t,z], zone_map[l,z], flow[t,l])
-            end
+            add_line_imports!(supply[t,z], t, z)
         end
     end
     @constraint(ED, power_balance[t in 1:T, z in 1:Z], supply[t,z] + total_nse[t,z] - demand[t,z] == 0)
@@ -482,7 +521,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
         derate_gen = [crm_derate[gen_resource_names[r]] for r in 1:G]
 
         # Eligible capacity: derated generation availability, derated storage net discharge,
-        # derated import/export flows, and voluntary curtailment (segments 2+, excludes emergency shedding)
+        # import/export flows net of line losses, and voluntary curtailment (segments 2+, excludes emergency shedding)
         @expression(ED, eCapResMargin[t in 1:T, z in 1:Z],
             sum(derate_gen[r]*x[r]*availability[t,r]*res_zone_map[r,z] for r in zone_generators[z]; init = AffExpr(0.0))
             + sum(y[seg,t,z] for seg in 2:nse_segs))
@@ -494,9 +533,7 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
                 end
             end
             if Z > 1
-                for l in zone_lines[z]
-                    add_to_expression!(eCapResMargin[t,z], zone_map[l,z], flow[t,l])
-                end
+                add_line_imports!(eCapResMargin[t,z], t, z)
             end
         end
 
@@ -548,6 +585,9 @@ function set_capacity_bounds!(bounds::CapacityBounds, capacity::AbstractVector{<
         set_lower_bound(v, -limit)
         set_upper_bound(v, limit)
     end
+    for (v, l) in zip(bounds.one_way, bounds.one_way_lines)
+        line_changed[l] && set_upper_bound(v, max(0.0, (bounds.existing_lines[l] + capacity_line[l])*bounds.flow_factor))
+    end
     copyto!(bounds.capacity, capacity)
     copyto!(bounds.capacity_line, capacity_line)
     return nothing
@@ -565,6 +605,9 @@ function capacity_duals(SP::Model)
     end
     for (d_upper, d_lower, l) in zip(bound_duals(bounds.flow_upper), bound_duals(bounds.flow_lower), bounds.lines)
         line_dual[l] += bounds.flow_factor*(d_upper - d_lower)
+    end
+    for (d, l) in zip(bound_duals(bounds.one_way_upper), bounds.one_way_lines)
+        line_dual[l] += bounds.flow_factor*d
     end
     return capacity_dual, line_dual
 end
@@ -850,7 +893,12 @@ function write_subproblem_results(ED::Model, inputs, settings; minimal_payload::
     if writes_scenario_time_series(settings)
         output["Power price"] = dual.(ED[:power_balance]).*settings["Scaling factor cost"]./t_weights
         output["Load shedding"] = nse
-        output["Net Flow"] = value.(ED[:flow])
+        # As sent, forward minus reverse. With losses the receiving zone gets less (net_line_imports).
+        net_flow = value.(ED[:flow])
+        for (i, l) in enumerate(findall(>(0), inputs["Line losses"]))
+            net_flow[:, l] .-= value.(ED[:reverse_flow][:, i])
+        end
+        output["Net Flow"] = net_flow
         if crm_flag
             output["CRM dual"] = dual.(ED[:cCapacityResMargin]).*settings["Scaling factor cost"]./t_weights
             output["CRM slack"] = value.(ED[:vCRMSlack])
