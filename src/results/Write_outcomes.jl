@@ -27,10 +27,17 @@ Julia stores arrays column-major, so a Julia Z×S×N array reads as N×S×Z in h
   expected/<metric>         N×Z, float32, the probability-weighted average over scenarios
   generation/expected       N×G, float32, MWh a year, columns as generation/resource
   generation/by_scenario    N×S×G, float32, only with "Generation by scenario" on
-  scenarios/label           S strings, D_<s>_F_<f>_W_<k>, in the cut archive's order (demand varies fastest)
+  scenarios/label           S strings in the cut archive's order: D_<s>_F_<f>_W_<k> with demand varying fastest,
+                            or the names in Scenarios.csv
   scenarios/{probability, hours}                 S: hours is the length of the modeled year
+  Only when the scenarios are a grid:
   scenarios/{demand, gas, weather}_level         S, int, 1-based
   scenarios/{demand, gas, weather}_value         S: fraction of peak, \$/MMBtu, weather library scenario
+  Only when they come from Scenarios.csv:
+  scenarios/weather_year    S, int, calendar year of the weather
+  scenarios/gas_price       S×Z, \$/MMBtu
+  scenarios/demand_twh      S, the system's annual demand
+  Always:
   scenarios/demand_mwh      S×Z, annual demand before any load shedding
   vars/{name, resource, zone, units}             n strings, as in the cut archive
   vars/{investment_cost_per_mw, fixed_om_per_mw} n, \$/MW-yr; investment includes the fixed O&M. A plan's
@@ -189,18 +196,24 @@ end
 function write_outcome_metadata(file, writer::OutcomeWriter)
     inputs = writer.inputs
     scenarios = inputs["Scenarios"]
-    selection = inputs["Scenario selection"]
     weights = inputs["Period weights"]           # T × K
 
     file["scenarios/label"] = scenarios.label
     file["scenarios/probability"] = scenarios.p
-    for (i, name) in enumerate(("Demand", "Gas", "Weather"))
-        level = getindex.(scenarios.levels, i)
-        file["scenarios/$(lowercase(name))_level"] = level
-        file["scenarios/$(lowercase(name))_value"] = Float64.(selection[name]["Values"][level])
+    demand_mwh = reduce(hcat, [annual_scenario_demand(inputs, ω) for ω in eachindex(scenarios)])
+    if scenarios.levels === nothing
+        file["scenarios/weather_year"] = inputs["Weather years"][scenarios.weather]
+        file["scenarios/gas_price"] = scenarios.gas_price
+        file["scenarios/demand_twh"] = vec(sum(demand_mwh; dims = 1)) ./ 1e6
+    else
+        for (i, name) in enumerate(("Demand", "Gas", "Weather"))
+            level = getindex.(scenarios.levels, i)
+            file["scenarios/$(lowercase(name))_level"] = level
+            file["scenarios/$(lowercase(name))_value"] = Float64.(inputs["Scenario selection"][name]["Values"][level])
+        end
     end
     file["scenarios/hours"] = [sum(weights[:, k]) for k in scenarios.weather]
-    file["scenarios/demand_mwh"] = reduce(hcat, [vec(sum(weights[:, scenarios.weather[ω]] .* scenario_demand(inputs, ω); dims = 1)) for ω in eachindex(scenarios)])
+    file["scenarios/demand_mwh"] = demand_mwh
 
     vars = capacity_variable_metadata(inputs)
     file["vars/name"], file["vars/resource"], file["vars/zone"], file["vars/units"] = vars.name, vars.resource, vars.zone, vars.units

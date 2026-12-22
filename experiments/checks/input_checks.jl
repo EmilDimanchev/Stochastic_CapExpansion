@@ -119,6 +119,7 @@ end
 function test_weather_library(test_index = "weather_library")
     library = CSV.read(joinpath(INPUT_CHECK_FOLDER, "Weather_library.csv"), DataFrame)
     tables = load_weather_library(INPUT_CHECK_FOLDER, 2)
+    tables = merge(tables, (demand = tables.demand[:, :, :, 1],))       # one demand pathway
     K = size(tables.demand, 3)
     @assert K == 10 && all(==(8760), sum(tables.weights, dims = 1)) "expected 10 scenarios of 8,760 weighted hours"
     @assert last(tables.source_files) == 1 "old file 1 should be scenario 10, got file $(last(tables.source_files))"
