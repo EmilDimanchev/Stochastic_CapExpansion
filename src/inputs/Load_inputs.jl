@@ -9,7 +9,11 @@ Optional columns, which change nothing when absent:
   Network.csv       Loss_fraction (share lost in transit); Existing_capacity_back (MW from the line's -1 zone to its
                     +1 zone, where it differs from Existing_capacity)
   Technologies.csv  Heat_rate_MMBtu_per_MWh_z<N> and Energy_limit_CF_z<N> (a zone's own value; blank uses the
-                    technology's), Capacity_LB_z<N>, Capacity_UB_z<N>, Capture_rate, Energy_limit_CF
+                    technology's), Capacity_LB_z<N>, Capacity_UB_z<N>, Capture_rate, Energy_limit_CF,
+                    Capex_multiplier_z<N> (on capital cost only; Cost_multiplier_z<N> also scales fixed O&M),
+                    Capex_credit (investment tax credit, a share of capital cost), Connection_per_kW_z<N> (grid
+                    connection), Capture_credit_per_t ($ per ton of CO2 captured, taken off operating cost)
+  Resources_storage.csv  Capex_multiplier, Capex_credit, Connection_per_kW
   Weather_library.csv  Year (the calendar year of each weather scenario, for results files)
 
 ==========#
@@ -139,6 +143,17 @@ function mean_system_demand(inputs)
     return total ./ weight'
 end
 
+# Upfront cost ($/kW) of row `row` of Technologies.csv in zone `z`, or of Resources_storage.csv (one zone per row,
+# `z` = nothing). The columns that change it are optional.
+function resource_upfront_cost(row, z::Union{Int,Nothing} = nothing)
+    zonal(name) = z === nothing ? name : "$(name)_z$z"
+    optional(name, default) = name in names(row) ? Float64(coalesce(row[name], default)) : default
+    credit = optional("Capex_credit", 0.0)
+    0 <= credit < 1 || error("$(row[1]): Capex_credit must be at least 0 and below 1 (a share, not a percentage), got $credit.")
+    return upfront_cost(row.Capex_per_kW; capex_multiplier = optional(zonal("Capex_multiplier"), 1.0), credit = credit,
+                        connection_per_kw = optional(zonal("Connection_per_kW"), 0.0))
+end
+
 function load_input_data(inputs_path, settings)
 
     # Collect data here
@@ -233,10 +248,14 @@ function load_input_data(inputs_path, settings)
     carbon(row) = ismissing(row.Fuel) ? 0.0 : fuel_row(row.Fuel).Carbon_t_per_MMBtu * (1 - captured(row))
     heat_rates = [Float64(coalesce(technology_zone_value(technologies, "Heat_rate_MMBtu_per_MWh", t, z), 0.0)) for (t, z) in offered]
 
+    credit_per_t(row) = "Capture_credit_per_t" in names(technologies) ? coalesce(row.Capture_credit_per_t, 0.0) : 0.0
+    credits = [ismissing(row.Fuel) ? 0.0 : capture_credit(heat_rate, fuel_row(row.Fuel).Carbon_t_per_MMBtu, captured(row), credit_per_t(row))
+               for (heat_rate, row) in zip(heat_rates, eachrow(technologies[resource_technology, :]))]
+
     # $/MWh, G × Ω
     inputs["Variable costs"] = [variable_cost(heat_rates[g],
                                               fuel_price(technologies[resource_technology[g], :], scenarios.gas_price[resource_zone[g], ω]),
-                                              technologies.Variable_OM_per_MWh[resource_technology[g]])
+                                              technologies.Variable_OM_per_MWh[resource_technology[g]]) - credits[g]
                                 for g in 1:G, ω in eachindex(scenarios)]
     # Energy_limit_CF is optional: the share of full-capacity energy a technology can produce in each
     # representative period (see generation_energy_limit in the subproblem), by zone where Energy_limit_CF_z<N> has a
@@ -247,10 +266,10 @@ function load_input_data(inputs_path, settings)
     inputs["CO2 emission intensities"] = [emission_intensity(heat_rates[g], carbon(technologies[t, :])) for (g, t) in enumerate(resource_technology)]
 
     # $/MW-yr, generation rows first
-    gen_investment = [annual_investment_cost(technologies.Capex_per_kW[t], technologies.Fixed_OM_per_kW_yr[t], technologies.Life_years[t], discount_rate;
+    gen_investment = [annual_investment_cost(resource_upfront_cost(technologies[t, :], z), technologies.Fixed_OM_per_kW_yr[t], technologies.Life_years[t], discount_rate;
                                              multiplier = technologies[t, "Cost_multiplier_z$z"])
                       for (t, z) in zip(resource_technology, resource_zone)]
-    stor_investment = [annual_investment_cost(storage_input.Capex_per_kW[o], storage_input.Fixed_OM_per_kW_yr[o], storage_input.Life_years[o], discount_rate) for o in 1:O]
+    stor_investment = [annual_investment_cost(resource_upfront_cost(storage_input[o, :]), storage_input.Fixed_OM_per_kW_yr[o], storage_input.Life_years[o], discount_rate) for o in 1:O]
     inputs["Investment costs"] = vcat(gen_investment, stor_investment)
     # The fixed O&M part of those, for reporting
     inputs["Fixed O&M costs"] = vcat([1000 * technologies[t, "Cost_multiplier_z$z"] * technologies.Fixed_OM_per_kW_yr[t] for (t, z) in zip(resource_technology, resource_zone)],
