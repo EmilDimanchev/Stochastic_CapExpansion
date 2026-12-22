@@ -296,6 +296,7 @@ function simple_comp(test_index)
     #outputs_exp, vectors = run_stochastic_exploration_single_type(SPs, inputs, settings, joinpath(results_folder, "Expected"), summary_folder; type = "System_Expected", vector_set = nothing, budget_multiplier=1.10)
     #outputs_cvar, vectors = run_stochastic_exploration_single_type(SPs, inputs, settings, joinpath(results_folder, "CVaR"), summary_folder; type ="System_Weighted_CVaR",vector_set = nothing, budget_multiplier=1.10)
     
+    inputs["Scenarios"].levels === nothing && error("run_base_mga plans for the mean demand, gas price and weather of a grid; the scenarios of $inputs_folder come from Scenarios.csv and have no such mean.")
     @info("Running base MGA test for mean scenario")
     
     # set all uncertainties to false and risk aversion to false for this test, since we are just running with one scenario selected

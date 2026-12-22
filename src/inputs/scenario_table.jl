@@ -6,9 +6,21 @@ Everything that differs between scenarios is looked up here: which weather year 
 and demand in each zone, and its probability. Hourly data is stored once per weather year (and demand
 pathway), never per scenario.
 
-A case's scenarios are a grid: every combination of the demand, gas and weather scenarios chosen in
-settings.yaml (grid_scenarios), numbered with demand varying fastest, then gas, then weather. That order
-is the one saved cut archives and outcome files use.
+A case's scenarios come from one of:
+  - a grid: every combination of the demand, gas and weather scenarios chosen in settings.yaml
+    (grid_scenarios), numbered with demand varying fastest, then gas, then weather. That order is the one
+    saved cut archives and outcome files use.
+  - Scenarios.csv in the input folder (read_joint_scenarios): one row per scenario, each with its own demand by
+    zone, gas price by zone and weather year. Columns:
+      Scenario                 name used in results files, e.g. S001 (letters, digits and _)
+      Probability              sums to 1
+      Weather                  Scenario number in Weather_library.csv
+      Blend_<pathway>          weight of each demand pathway, summing to 1. Pathways are the Demand_<pathway>_z<N>
+                               columns of Weather_library.csv; with plain Demand_z<N> there are no Blend columns
+      Demand_scale_z<N>        multiplies the blended hourly demand
+      Demand_block_MW_z<N>     MW added to every hour, after scaling (data centres)
+      Gas_price_z<N>           $/MMBtu
+Either way, "Scenarios: Subset" in the settings (scenario numbers) keeps only some of them.
 
 ==========#
 
@@ -45,6 +57,33 @@ function grid_scenarios(demand_adders::AbstractMatrix, gas_prices::AbstractVecto
                        [demand_adders[levels[ω][1], z] for z in 1:Z, ω in 1:Ω], levels)
 end
 
+# Scenarios.csv as a ScenarioSet, with `weather` still in library numbers. `pathways` are the demand pathways of the
+# weather library and `n_weather` its number of scenarios.
+function read_joint_scenarios(path::AbstractString, pathways::AbstractVector{<:AbstractString}, Z::Int, n_weather::Int)
+    table = CSV.read(path, DataFrame; stringtype = String)
+    blends = pathways == [""] ? String[] : "Blend_" .* pathways
+    zonal(prefix) = ["$(prefix)_z$z" for z in 1:Z]
+    expected = vcat("Scenario", "Probability", "Weather", blends, zonal("Demand_scale"), zonal("Demand_block_MW"), zonal("Gas_price"))
+    problem(text) = error("$path: $text")
+    missing_columns, extra_columns = setdiff(expected, names(table)), setdiff(names(table), expected)
+    isempty(missing_columns) || problem("missing columns $(join(missing_columns, ", ")).")
+    isempty(extra_columns) || problem("unknown columns $(join(extra_columns, ", ")). Demand pathways of this case: $(isempty(blends) ? "none" : join(pathways, ", ")).")
+    nrow(table) > 0 || problem("no scenarios.")
+    any(ismissing, Matrix(table)) && problem("blank cells.")
+
+    values(columns) = permutedims(Matrix{Float64}(table[:, columns]))      # columns × Ω
+    label, p = string.(table.Scenario), Float64.(table.Probability)
+    allunique(label) && all(occursin.(r"^\w+$", label)) || problem("Scenario names must be unique, with only letters, digits and _.")
+    all(>(0), p) && isapprox(sum(p), 1; atol = 1e-6) || problem("Probability must be positive and sum to 1 (sums to $(sum(p))).")
+    all(k -> isinteger(k) && 1 <= k <= n_weather, table.Weather) || problem("Weather must be a scenario of Weather_library.csv, 1 to $n_weather.")
+    blend = isempty(blends) ? ones(1, nrow(table)) : values(blends)
+    all(>=(0), blend) && all(isapprox.(sum(blend; dims = 1), 1; atol = 1e-6)) || problem("the Blend_ columns must be at least 0 and sum to 1 in every row.")
+    demand_scale, demand_block, gas_price = values(zonal("Demand_scale")), values(zonal("Demand_block_MW")), values(zonal("Gas_price"))
+    all(>=(0), demand_scale) && all(>=(0), demand_block) || problem("Demand_scale and Demand_block_MW can't be negative.")
+    all(>(0), gas_price) || problem("Gas_price must be positive.")
+    return ScenarioSet(label, p ./ sum(p), Int.(table.Weather), gas_price, blend, demand_scale, demand_block, nothing)
+end
+
 """
     select_scenarios(inputs, ωs)
 
@@ -64,6 +103,7 @@ function select_scenarios(inputs::AbstractDict, ωs::AbstractVector{<:Integer})
     selected["Demand"] = inputs["Demand"][:, :, years, :]
     selected["Generation availability"] = inputs["Generation availability"][:, :, years]
     selected["Period weights"] = inputs["Period weights"][:, years]
+    selected["Weather years"] = inputs["Weather years"][years]
     selected["Variable costs"] = inputs["Variable costs"][:, ωs]
     selected["Scenarios"] = ScenarioSet(all_scenarios.label[ωs], p ./ sum(p), [searchsortedfirst(years, k) for k in all_scenarios.weather[ωs]],
                                         all_scenarios.gas_price[:, ωs], all_scenarios.blend[:, ωs], all_scenarios.demand_scale[:, ωs],
@@ -78,6 +118,10 @@ function describe_scenarios(scenarios::ScenarioSet)
     S, F, K = (length(unique(getindex.(scenarios.levels, i))) for i in 1:3)
     return "$n ($S demand × $F gas × $K weather)"
 end
+
+# Annual demand of scenario ω in each zone, MWh, before any load shedding
+annual_scenario_demand(inputs::AbstractDict, ω::Int) =
+    vec(sum(inputs["Period weights"][:, inputs["Scenarios"].weather[ω]] .* scenario_demand(inputs, ω); dims = 1))
 
 # Hourly demand of scenario ω before its flat block, hours × zones (MW). Not stored anywhere: each
 # subproblem computes its own hours.

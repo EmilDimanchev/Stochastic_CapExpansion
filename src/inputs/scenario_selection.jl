@@ -129,7 +129,17 @@ function scenario_selection_table(selection)
     return DataFrame(rows)
 end
 
+# The same for the scenarios of a Scenarios.csv, one row each. Gas price is averaged over zones by demand.
+function joint_scenario_table(inputs)
+    scenarios = inputs["Scenarios"]
+    demand = reduce(hcat, [annual_scenario_demand(inputs, ω) for ω in eachindex(scenarios)])      # Z × Ω
+    return DataFrame(Scenario = scenarios.label, Probability = scenarios.p, Weather_year = inputs["Weather years"][scenarios.weather],
+                     Demand_TWh = vec(sum(demand; dims = 1)) ./ 1e6,
+                     Gas_price_mean = vec(sum(scenarios.gas_price .* demand; dims = 1) ./ sum(demand; dims = 1)))
+end
+
 function write_scenario_selection(inputs::Dict, folder::String)
     mkpath(folder)
-    CSV.write(joinpath(folder, "Scenario_selection.csv"), scenario_selection_table(inputs["Scenario selection"]))
+    table = inputs["Scenarios"].levels === nothing ? joint_scenario_table(inputs) : scenario_selection_table(inputs["Scenario selection"])
+    CSV.write(joinpath(folder, "Scenario_selection.csv"), table)
 end
