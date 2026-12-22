@@ -48,7 +48,7 @@ inputs = load_input_data("inputs/Inputs_2z_7tech", settings)
 
 ```
 src/                  the model; loaded by src/Stochastic_CapExpansion.jl (file list and order there)
-  inputs/             input loading, conversion of old and GenX folders, costs, scenario selection
+  inputs/             input loading, the scenario list, conversion of old, GenX and PowerGenome folders, costs
   model/benders/      master problem, subproblems and workers, the cut pool, the Benders loop
   model/sampling/     GridFill: plan bank, cut-based bounds, sampling and evaluation
   model/mga_vectors.jl  MGA directions
@@ -66,6 +66,16 @@ docs/                 notes on the method
 
 `DATA_SOURCES_16z_2045.md` is the living record of where every input of the 2045 16-zone case comes from and how it was changed.
 Whoever changes an input updates its row in the same commit.
+
+## Scenarios
+
+The model works on one list of scenarios, `inputs["Scenarios"]` (`src/inputs/scenario_table.jl`), filled in one of two ways:
+
+- **A grid**: every combination of the demand and gas levels in `settings.yaml` and the weather years in `Weather_library.csv`.
+- **A list**: `Scenarios.csv` in the input folder, one row per scenario with its probability, weather year, and demand and gas price by zone.
+  The settings' `Scenarios` block may then hold only `Subset`, the numbers of the scenarios to run. `inputs/Inputs_16z_2045` works this way.
+
+`select_scenarios(inputs, numbers)` keeps some of the scenarios of either kind and rescales their probabilities.
 
 ## Results
 
