@@ -14,8 +14,8 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
 function with_one_way_rows(SP)
     b = SP.ext[:Capacity_bounds]
     delete_upper_bound.(b.one_way)
-    for (v, l) in zip(b.one_way, b.one_way_lines)
-        @constraint(SP, v <= (b.existing_lines[l] + SP[:x_line][l])*b.flow_factor)
+    for (v, l, existing) in zip(b.one_way, b.one_way_lines, b.one_way_existing)
+        @constraint(SP, v <= (existing + SP[:x_line][l])*b.flow_factor)
     end
     return SP
 end
