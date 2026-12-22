@@ -7,7 +7,7 @@ exchange of cuts. This file says what a job is, run with the same code as on one
 (solve_anchor!) or a whole MGA direction (run_mga_vector!). The masters are started once
 (start_mga_masters), solve the anchors in chains of neighbouring risk weights (anchor_queues), get the MGA
 budget and the main pool's cuts (prepare_mga_masters!), then solve the directions, grouped so that each
-master gets similar ones (direction_queues); guided MGA runs a batch of directions per round on them.
+master gets similar ones (direction_queues).
 
 Every solve is recorded on the main process, which alone has the Summary rows, the outcome file and the
 bank: record_solve! and checkpoint_summary! on a master process call record_from_master and
@@ -124,32 +124,30 @@ function prepare_mga_masters!(run::ExplorationRun, masters::MasterSet, extreme_v
 end
 
 # Stage 3 on n_masters master processes: solves every direction in `vectors`, as the one-master loop does.
-# anchor_plans: capacities of the anchor solves, one column each, for grouping the directions. The
-# directions are numbered first, first + 1, ... of `total` (guided MGA calls this once per round).
+# anchor_plans: capacities of the anchor solves, one column each, for grouping the directions.
 # `masters`: running masters (prepare_mga_masters!), kept afterwards; else new ones are started for these
 # directions and stopped.
 function run_mga_on_masters!(run::ExplorationRun, vectors, extreme_values, anchor_plans::Matrix{Float64}, n_masters::Int;
-                             first::Int = 1, total::Int = first + length(vectors) - 1, masters::Union{MasterSet, Nothing} = nothing)
+                             masters::Union{MasterSet, Nothing} = nothing)
     if masters === nothing
         masters = start_mga_masters(run, n_masters)
         try
             prepare_mga_masters!(run, masters, extreme_values)
-            return run_mga_on_masters!(run, vectors, extreme_values, anchor_plans, n_masters; first = first, total = total, masters = masters)
+            return run_mga_on_masters!(run, vectors, extreme_values, anchor_plans, n_masters; masters = masters)
         finally
             stop_masters!(masters)
         end
     end
     length(masters.pids) == n_masters || error("run_mga_on_masters!: $n_masters masters asked for, $(length(masters.pids)) running.")
     iterations, n_before = length(vectors), length(run.run_labels)
-    spread = anchor_spread(anchor_plans)
+    spread = vec(maximum(anchor_plans; dims = 2) .- minimum(anchor_plans; dims = 2))
     queues = direction_queues(vectors, spread, n_masters)
-    number(i) = first + i - 1     # the direction number of vectors[i]
-    @info("=== MGA: $iterations directions on $n_masters masters, " * join(("M$m: $(join(number.(q), " "))" for (m, q) in enumerate(queues)), "; "))
+    @info("=== MGA: $iterations directions on $n_masters masters, " * join(("M$m: $(join(q, " "))" for (m, q) in enumerate(queues)), "; "))
 
     MGA_STAGE[] = stage = MGAStage(run)
     try
-        run_jobs_on_masters!(run_mga_job!, [(number(i), total, vectors[i]) for i in 1:iterations], queues, masters, run.cut_pool, run.MP;
-                             on_finished = i -> lock(() -> finish_mga_vector!(run, number(i), total), stage.lock))
+        run_jobs_on_masters!(run_mga_job!, [(i, iterations, vectors[i]) for i in 1:iterations], queues, masters, run.cut_pool, run.MP;
+                             on_finished = i -> lock(() -> finish_mga_vector!(run, i, iterations), stage.lock))
     finally
         MGA_STAGE[] = nothing
     end

@@ -23,7 +23,7 @@ those that bound also go to the other masters, at the start of their next job (c
 Flow, with the process each function runs on:
   start_masters            main     start the processes; on each, start_parallel_master!
   start_parallel_master!   master   build the master problem, its cut pool and the caller's context
-  run_jobs_on_masters!     main     hand out one batch of jobs, collect their cuts (repeatable, e.g. once per guided MGA round)
+  run_jobs_on_masters!     main     hand out one batch of jobs, collect their cuts (repeatable: the anchors, then the MGA directions)
   run_parallel_job!        master   take in the others' cuts, run one job, return its new cuts
   update_masters!          main     change every master's context (e.g. add the MGA budget once the anchors are known)
   share_pool!              main     send each master the main pool's cuts it doesn't have
@@ -38,7 +38,7 @@ taking in cuts. Sending results through a RemoteChannel would move each one twic
 owns the channel, then to the master). tests/parallel_communication_benchmark.jl measures all of this.
 
 The master processes exist only from start_masters to stop_masters!; in between, workers() includes
-them, so code that hands work to workers() must not run then (coverage takes the subproblem workers by pid).
+them, so code that hands work to workers() must not run then.
 
 ==============================#
 
@@ -86,7 +86,7 @@ end
 #---- On the main process -------------------------------------------------------------------
 
 # The master processes, as the main process keeps them from start_masters to stop_masters!. Several
-# batches of jobs (run_jobs_on_masters!) can run on them in turn, e.g. guided MGA's rounds; each master
+# batches of jobs (run_jobs_on_masters!) can run on them in turn, the anchors and then the MGA directions; each master
 # keeps its master problem, cut pool and context in between.
 mutable struct MasterSet
     pids::Vector{Int}

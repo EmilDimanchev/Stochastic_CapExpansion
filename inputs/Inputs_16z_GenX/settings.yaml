@@ -143,21 +143,6 @@ Outcome export settings: # results by plan, scenario and zone, see src/results/W
   Export outcomes: true # write Summary/outcomes_<Summary name>.h5
   Generation by scenario: false # also keep each generator's annual MWh in every scenario, not just its expected value (~400 MB before compression at 16 zones)
 
-Coverage settings: # certified coverage of the near-optimal set after exploration, see src/model/master/coverage.jl and docs/coverage_measure.pdf
-  Coverage measure: false # true: after GridFill, write Summary/Coverage_ranges.csv and Coverage_directions.csv and a COVERAGE| block in the log
-  Directions: 50 # random test directions in scaled capacity space, two outer LPs each (n and -n): the held-out set (its own random stream; the final measure and the guided trend use it) and each guided round's candidates
-  Ranges: true # also the inner and outer range of every capacity and every technology total, two outer LPs each
-  Budget tolerance: null # ε: measure the near-optimal set at budget δ + ε·max(1, |δ|), on both sides. null: the tolerance the MGA solves accept their plans at (the larger of Budget convergence tolerance and Convergence tolerance), so every accepted MGA plan is in the inner set. 0: P(δ) itself, without the MGA plans over δ by their Benders gap
-  Cut subset: "all" # "all": every cut of the run. "active": only cuts that are some subproblem's best at a solved plan (smaller LP, looser outer set, still valid)
-  Separation tolerance: 1.0e-6 # outer LPs (each starts from a few cuts and adds violated ones from the bank): a cut is added when it is above the LP's subproblem cost by more than this, relative to max(1, |cut value|), in master units
-  Max separation rounds: 100 # outer LPs: most separation re-solves per direction. Stopping early leaves a valid but looser outer bound (logged)
-  Bootstrap samples: 1000 # resamples of the directions for the standard error of WC
-  Guided directions: false # true: MGA directions are chosen in rounds, the test directions with the largest gap between the verified plans and the cut model, instead of random ones ("Vector type"). "MGA vectors" stays the most to solve
-  Directions per round: 4 # guided: MGA directions solved between coverage measurements (with several "MGA masters", at least their number keeps them all busy)
-  Coverage target: 0.05 # guided: stop once WC >= 1 - this
-  Evaluation every: 10 # guided: also measure WC on the held-out directions after every this many MGA directions (and at the start and end), for a low-noise trend in Summary/Coverage_trend.csv. 0: only in the final measure
-  Max pick similarity: 0.6 # guided: skip a candidate whose outer-LP plan points the same way as an earlier pick's (cosine above this, about 53° apart, seen from the verified plans' centre in scaled coordinates), unless too few candidates are left. 1: no filter, picks in gap order
-
 Cut export settings: # pruned cut archive for the Grid Options Explorer, see src/results/Export_cuts.jl
   Export cuts: true # true: write Summary/cut_archive_<Summary name>.h5 at the end of the run
   Distillation: "planes" # "planes": one plane per scenario and plan, the sum of each block's best cut there (small and fast; the loss between plans is measured and reported, not bounded).

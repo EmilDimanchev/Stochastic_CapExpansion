@@ -158,7 +158,7 @@ _pm_objective(MP, pool, settings) = (separate!(pool, MP, settings, 0.5); objecti
             out = benders_algorithm(inputs, settings, MP, SPs, "After"; cut_pool = pool, mga_vector = 99)
             @test length(out["Gaps"]) <= 3
 
-            # The same masters for several batches (guided MGA's rounds): no new processes, and each keeps its pool
+            # The same masters for several batches (the anchors, then the MGA directions): no new processes, and each keeps its pool
             MP2, pool2 = build_planning_model(inputs, settings), CutPool(settings)
             masters = start_masters(2, pool2, MP2, SPs, inputs, settings; make_context = cost_solve_context, context_args = (results,), files = jobs_file)
             try

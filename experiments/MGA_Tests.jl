@@ -31,7 +31,6 @@ include("runs/risk_pareto_runs.jl")       # risk_pareto_*, wing_caps_test_*, war
 include("runs/design_evaluation_runs.jl") # run_design_csv_evaluation_*, reevaluate_plans_*
 include("runs/sampling_runs.jl")          # test_gridfill_units, gridfill_test_*, weather_gridfill_test_della, test_cut_export_units, test_run_log_units, test_run_settings_units, test_cold_start_units, test_final_plan_units, test_capacity_bounds_units, test_cut_rows_units, cut_export_test_laptop
 include("runs/single_scenario_runs.jl")   # single_scenario_optima_*, missed_plans_16z, test_single_scenario_units
-include("runs/coverage_runs.jl")          # coverage_from_files, test_coverage_units
 
 # Diagnostic checks
 include("checks/cut_checks.jl")           # test_cut_management, test_cut_pool, test_cut_trim_rules (hours), test_cut_cap_scaling
