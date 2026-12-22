@@ -7,3 +7,6 @@ C\*(ω), the least cost if scenario ω were certain. Used by `experiments/mga/si
   saved plan and its cost (an upper bound), and the share of saved plans outside the 10% near-optimal set at each bound.
 - `reference_plans.csv`: that cheapest plan's investment and operating cost ($) and its 373 capacities (MW). Rewrite it with
   `prepare_single_scenario_reference("path/to/outcomes_GridFill.h5")`.
+
+That run is older than the 16-zone line losses (`b00a795`) and the line limits, hydro and heat rates by zone (`8bb2b1d`), so these files
+only fit code and inputs from before them. Later runs need `reference_folder = nothing`, or both files rebuilt from a newer run.
