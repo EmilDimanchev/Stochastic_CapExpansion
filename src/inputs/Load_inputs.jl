@@ -87,6 +87,9 @@ function load_input_data(inputs_path, settings)
     inputs["Max expansion"] = Array(lines_input[:, "Max_expansion"])
     inputs["CAPEX per MW"] = Array(lines_input[:, "CAPEX_per_MW"])
     inputs["Zone map"] = Array(lines_input[:, zone_columns])
+    # Share of the energy sent that is lost on the way (0.028 = 2.8%). Optional column: none means no losses.
+    inputs["Line losses"] = "Loss_fraction" in names(lines_input) ? Float64.(lines_input[:, "Loss_fraction"]) : zeros(size(lines_input, 1))
+    all(l -> 0 <= l < 1, inputs["Line losses"]) || error("Network.csv in $inputs_path: Loss_fraction must be at least 0 and below 1 (a share, not a percentage).")
 
     # ~~~
     # Technologies: one row per technology, expanded here to one resource per zone

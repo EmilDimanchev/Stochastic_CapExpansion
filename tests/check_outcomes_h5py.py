@@ -73,7 +73,9 @@ def main(outcome_path, summary_path):
     assert (unserved <= demand[None] * (1 + 1e-6)).all(), "more energy unserved than demanded"
     assert (by_zone["nse_cost"] + by_zone["crm_slack_cost"] <= by_zone["op_cost"] * (1 + 1e-5) + 1).all(), "parts exceed op_cost"
     imports = by_zone["net_imports"]
-    assert (np.abs(imports.sum(axis=2)) <= 1e-4 * np.abs(imports).sum(axis=2) + 1).all(), "net imports don't cancel"
+    # Zones together receive what they send minus line losses, so the sum is never above 0
+    total, traded = imports.sum(axis=2), np.abs(imports).sum(axis=2)
+    assert (total <= 1e-4 * traded + 1).all(), "net imports add up to more than was sent"
     assert len(set(variable_zone)) >= Z
     print("PASSED")
 

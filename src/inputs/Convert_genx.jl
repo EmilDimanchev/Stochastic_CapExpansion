@@ -345,6 +345,23 @@ function build_genx_storage(generators, discount_rate; new_duration_hours = 4.0)
     return table
 end
 
+# Losses between regions from EPA Platform v6 documentation, section 3.3.4: 2.8% in WECC, 2.4% in ERCOT and the Eastern
+# interconnect. EPA gives none for ties between interconnects: ties to WECC use 2.8%, others 2.4%. The case's own
+# Line_Loss_Percentage (4-16%) isn't used, because it appears to include losses inside each region as well.
+const EPA_WECC_LOSS, EPA_OTHER_LOSS = 0.028, 0.024
+const GENX_WECC_REGIONS = ("CA", "NWPP", "SRSG", "WECCC")
+const GENX_OTHER_REGIONS = ("ISNE", "MISC", "MISS", "MISW", "NYCW", "NYUP", "PJM", "SOU", "SPP", "SRCA", "SRCE", "TRE")
+
+# `path` is GenX's transmission_path_name, e.g. "CA_to_NWPP"
+function epa_line_loss(path)
+    ends = split(path, "_to_")
+    if length(ends) != 2 || !all(e -> e in GENX_WECC_REGIONS || e in GENX_OTHER_REGIONS, ends)
+        @warn("No EPA line loss for $path: its regions aren't known, so it gets no losses.")
+        return 0.0
+    end
+    return any(in(GENX_WECC_REGIONS), ends) ? EPA_WECC_LOSS : EPA_OTHER_LOSS
+end
+
 function _genx_network(old_network, Z)
     table = DataFrame(Lines = old_network.Network_Lines)
     for z in 1:Z
@@ -353,6 +370,9 @@ function _genx_network(old_network, Z)
     table.Existing_capacity = Float64.(old_network.Line_Max_Flow_MW)
     table.Max_expansion = Float64.(old_network.Line_Max_Reinforcement_MW)
     table.CAPEX_per_MW = Float64.(old_network.Line_Reinforcement_Cost_per_MWyr) # already annual, as the master problem expects
+    if "transmission_path_name" in names(old_network)
+        table.Loss_fraction = epa_line_loss.(old_network.transmission_path_name)
+    end
     return table
 end
 
@@ -406,9 +426,12 @@ function _write_genx_notes(new_folder, source, rep_weeks, weather_years, scores,
         ## Hydro limits
         The source has hydro flat at 1.0. It's now capped at 80% of capacity in any hour (fleet availability, ORNL/DOE U.S. Hydropower Market Report, 2023 edition) and at 38% of full-capacity energy in each representative week (2016-2025 mean capacity factor, EIA Electric Power Monthly Table 6.07.B). The same values apply to every zone and season, and to conventional and small hydro alike, so this has no seasonal or regional shape. The energy limit uses a dispatch result as a stand-in for water and operating limits.
 
+        ## Line losses
+        `Loss_fraction` in Network.csv is EPA Platform v6's average loss between regions (section 3.3.4): 2.8% in WECC and 2.4% elsewhere. EPA gives none for ties between interconnects, so ties to WECC use 2.8% and SPP-ERCOT 2.4%. The case's own Line_Loss_Percentage (4-16%) isn't used, because it appears to include losses inside each region too. A line whose region names aren't recognized has no losses.
+
         ## Not represented
         - Dropped resources: $(join(dropped, ", ")).
-        - Unit commitment, ramping and minimum power, line losses, zone-specific fuel prices, storage variable O&M, and moving hydro energy between weeks.
+        - Unit commitment, ramping and minimum power, zone-specific fuel prices, storage variable O&M, and moving hydro energy between weeks.
         - Build-limit policy: the case's inactive minimum capacity and CO2 inputs aren't carried over.
         """)
     end

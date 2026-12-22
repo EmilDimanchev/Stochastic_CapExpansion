@@ -23,8 +23,11 @@ Distributed generation is assumed to be solar and uses its zone's new-build sola
 ## Hydro limits
 The source has hydro flat at 1.0. It's now capped at 80% of capacity in any hour (fleet availability, ORNL/DOE U.S. Hydropower Market Report, 2023 edition) and at 38% of full-capacity energy in each representative week (2016-2025 mean capacity factor, EIA Electric Power Monthly Table 6.07.B). The same values apply to every zone and season, and to conventional and small hydro alike, so this has no seasonal or regional shape. The energy limit uses a dispatch result as a stand-in for water and operating limits.
 
+## Line losses
+`Loss_fraction` in Network.csv is EPA Platform v6's average loss between regions (section 3.3.4): 2.8% in WECC and 2.4% elsewhere. EPA gives none for ties between interconnects, so ties to WECC use 2.8% and SPP-ERCOT 2.4%. The case's own Line_Loss_Percentage (4-16%) isn't used, because it appears to include losses inside each region too. A line whose region names aren't recognized has no losses.
+
 ## Not represented
 - Dropped resources: Coal_CCS90AvgCF_Moderate, Nuclear_Nuclear_Moderate, comm_space_heat_cool, comm_water_heat, res_space_heat_cool, res_water_heat, trans_light_duty.
-- Unit commitment, ramping and minimum power, line losses, zone-specific fuel prices, storage variable O&M, and moving hydro energy between weeks.
+- Unit commitment, ramping and minimum power, zone-specific fuel prices, storage variable O&M, and moving hydro energy between weeks.
 - Build-limit policy: the case's inactive minimum capacity and CO2 inputs aren't carried over.
 

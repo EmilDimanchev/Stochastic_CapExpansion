@@ -22,7 +22,7 @@ const OUTCOME_METRICS = (
     (name = "price_avg",      units = "\$/MWh", description = "Average power price over the year's hours, weighted by representative period"),
     (name = "load_payment",   units = "\$",    description = "Hourly price × served demand. Over served demand (demand_mwh - nse_emergency - nse_voluntary) it gives the load-weighted price"),
     (name = "emissions",      units = "t",     description = "CO2 emitted by the zone's generators"),
-    (name = "net_imports",    units = "MWh",   description = "Net energy received over transmission lines. Sums over zones to 0."))
+    (name = "net_imports",    units = "MWh",   description = "Net energy received over transmission lines, after losses. Sums over zones to minus the line losses."))
 
 # The metric names, in column order
 outcome_names() = [m.name for m in OUTCOME_METRICS]
@@ -51,7 +51,7 @@ function zonal_outcomes(ED::Model, inputs, settings)
     voluntary = dropdims(sum(unserved[2:end, :, :]; dims = 1); dims = 1)
     served = value.(ED[:demand]).*scale_demand .- emergency .- voluntary
     price = dual.(ED[:power_balance]).*scale_cost./weights      # $/MWh
-    net_imports = Z > 1 ? annual(value.(ED[:flow]).*scale_demand * inputs["Zone map"]) : zeros(Z)
+    net_imports = Z > 1 ? annual(net_line_imports(ED, inputs).*scale_demand) : zeros(Z)
 
     columns = (
         op_cost        = value.(ED[:cost_by_zone]).*to_dollars,
