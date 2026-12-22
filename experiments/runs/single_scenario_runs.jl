@@ -9,6 +9,11 @@ leaves out (experiments/mga/single_scenario.jl). On Della, then on the Mac:
 
 Calling single_scenario_optima again with the same test_index skips the scenarios already solved.
 
+The reference plans and bounds are from the Dec 17, 2026 run, whose 16-zone model had no line losses, line limits by direction,
+or hydro and heat rates by zone. With those inputs check 1 fails in every scenario, so until there is a reference
+from a run that has them, pass reference_folder = nothing and a new test_index:
+  single_scenario_optima_della("single_scenario_16z_dec21"; reference_folder = nothing)
+
 ==========#
 
 const SINGLE_SCENARIO_REFERENCE = joinpath(@__DIR__, "..", "designs", "single_scenario_optima")
