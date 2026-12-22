@@ -64,6 +64,9 @@ inputs/               input folders (settings.yaml and the case CSVs)
 docs/                 notes on the method
 ```
 
+`DATA_SOURCES_16z_2045.md` is the living record of where every input of the 2045 16-zone case comes from and how it was changed.
+Whoever changes an input updates its row in the same commit.
+
 ## Results
 
 Each run writes one folder per solve under its results folder, and a Summary folder with one row
