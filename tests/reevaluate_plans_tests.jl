@@ -23,8 +23,7 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
     R = length(inputs["Resources"])
     costs = map(plans) do x
         out = run_all_subproblems(SPs, inputs, settings, x[1:R], x[R+1:end])
-        evaluate_subproblems(out, inputs["Demand scenario probabilities"], inputs["Gas price scenario probabilities"],
-                             inputs["Weather scenario probabilities"], settings["Value-at-Risk percent"])
+        evaluate_subproblems(out, scenario_probabilities(inputs), settings["Value-at-Risk percent"])
     end
 
     mktempdir() do dir

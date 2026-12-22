@@ -31,7 +31,7 @@ function build_crm_settings(inputs_folder::String)
 end
 
 function solve_with_capacity(inputs, settings, capacity::Vector{Float64}, capacity_line::Vector{Float64})
-    SP = build_subproblem(inputs, settings, [1, 1, 1])
+    SP = build_subproblem(inputs, settings, 1)
     set_subproblem_capacity!(SP, capacity, capacity_line)
     optimize!(SP)
     @test termination_status(SP) == MOI.OPTIMAL
@@ -112,7 +112,7 @@ function main()
             settings_off["CRM flag"] = false
             inputs_off = load_input_data(inputs_folder, settings_off)
 
-            SP = build_subproblem(inputs_off, settings_off, [1, 1, 1])
+            SP = build_subproblem(inputs_off, settings_off, 1)
             @test !haskey(SP, :cCapacityResMargin)
             @test !haskey(SP, :vCRMSlack)
         end

@@ -31,14 +31,14 @@ end
 
 # One Benders iteration's worth of cuts (one per subproblem) from random SP outputs; returns their refs.
 function _add_random_cuts!(MP, inputs, settings, it, case, rng)
-    S, F, K, B = size(MP[:alpha])
+    dims = size(MP[:alpha])
     R = inputs["Number of generation resources"] + inputs["Number of storage resources"]
     L = inputs["Number of lines"]
-    sp_obj = settings["Scaling factor cost"] .* (1 .+ rand(rng, S, F, K, B))
-    cap_dual = -settings["Scaling factor cost"] .* rand(rng, R, S, F, K, B) ./ 1e3 # op cost falls with capacity
-    line_dual = -settings["Scaling factor cost"] .* rand(rng, L, S, F, K, B) ./ 1e3
+    sp_obj = settings["Scaling factor cost"] .* (1 .+ rand(rng, dims...))
+    cap_dual = -settings["Scaling factor cost"] .* rand(rng, R, dims...) ./ 1e3 # op cost falls with capacity
+    line_dual = -settings["Scaling factor cost"] .* rand(rng, L, dims...) ./ 1e3
     x_prev = rand(rng, R) .* inputs["Capacity upper bounds"]
-    return add_optimality_cuts!(MP, sp_obj, cap_dual, line_dual, x_prev, rand(rng, L), ones(S, F, K, B), inputs, settings, it, case)
+    return add_optimality_cuts!(MP, sp_obj, cap_dual, line_dual, x_prev, rand(rng, L), ones(dims...), inputs, settings, it, case)
 end
 
 _cut_signature(con) = (obj = constraint_object(con); (Dict(obj.func.terms), MOI.constant(obj.set) - obj.func.constant))
@@ -235,15 +235,15 @@ function test_cut_cap_scaling(test_index = "cut_cap_scaling")
     settings["Scenarios"]["Gas"]["Count"] = 1
     settings["Scenarios"]["Weather"]["Count"] = 2
     inputs = load_input_data(folder, settings)
-    n_scenarios = inputs["Number of demand scenarios"] * inputs["Number of gas price scenarios"] * inputs["Number of weather scenarios"]
+    Ω = n_scenarios(inputs)
     cfg = settings["Cut settings"]
     for B in (1, 5)
         s = merge(settings, Dict("Subproblems per scenario" => B))
         MP = build_planning_model(inputs, s)
         pool = CutPool(s)
-        @assert n_subproblems(MP) == n_scenarios * B
-        @assert cuts_retained(pool, MP) == round(Int, cfg["Cuts retained per subproblem"] * n_scenarios * B)
-        @assert cuts_per_round(pool, MP) == round(Int, cfg["Cuts per round per subproblem"] * n_scenarios * B)
+        @assert n_subproblems(MP) == Ω * B
+        @assert cuts_retained(pool, MP) == round(Int, cfg["Cuts retained per subproblem"] * Ω * B)
+        @assert cuts_per_round(pool, MP) == round(Int, cfg["Cuts per round per subproblem"] * Ω * B)
     end
 
     # trim_cuts! keeps exactly the scaled cap: 3 iterations of cuts, cap of 2 iterations' worth

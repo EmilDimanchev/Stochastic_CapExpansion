@@ -33,7 +33,7 @@ function cov_toy_inputs(; R = 2, S = 6, B = 2, ub = fill(20.0, R), cinv = fill(1
         "Number of zones" => 1, "Number of lines" => 1, "Resource zone map" => ones(R, 1), "Zone map" => ones(1, 1),
         "Investment costs" => Float64.(cinv), "CAPEX per MW" => [line_capex], "Max expansion" => [line_max],
         "Capacity upper bounds" => Float64.(ub), "Capacity lower bounds" => zeros(R),
-        "Demand scenario probabilities" => fill(1 / S, S), "Gas price scenario probabilities" => [1.0], "Weather scenario probabilities" => [1.0],
+        "Scenarios" => grid_scenarios(zeros(S, 1), [0.0], fill(1 / S, S), [1.0], [1.0]),
         "Set of first periods" => collect(1:B), "Set of last periods" => collect(1:B))
 end
 
@@ -70,8 +70,8 @@ cov_solve(name, x, tc, p, B, inputs) = toy_block_solve(name, x, tc, p, B; inv_co
 # budget, all in the master's units (divided by `scale`), and x >= 1e-5 as in the master.
 function cov_exact_model(tc::ToyCost, inputs, settings, budgets)
     scale, Ψ = settings["Scaling factor cost"], settings["Value-at-Risk percent"]
-    S, B = length(inputs["Demand scenario probabilities"]), settings["Subproblems per scenario"]
-    p = inputs["Demand scenario probabilities"]
+    S, B = n_scenarios(inputs), settings["Subproblems per scenario"]
+    p = scenario_probabilities(inputs)
     cost = vcat(inputs["Investment costs"], inputs["CAPEX per MW"]) ./ scale
     d = length(cost)
     m = Model(HiGHS.Optimizer); set_silent(m)
@@ -101,7 +101,7 @@ function cov_toy(; seed = 1, R = 2, S = 6, B = 2)
     inputs, settings = cov_toy_inputs(; R = R, S = S, B = B), cov_toy_settings(B)
     d = R + 1
     tc = toy_cost(rng, S * B, 4, d)
-    p = inputs["Demand scenario probabilities"]
+    p = scenario_probabilities(inputs)
     budgets = Dict{String,Any}("Transformed" => Dict("budget" => Inf, "transform_sys" => 0.05, "transform_cvar" => 0.03))
     m, x, lhs = cov_exact_model(tc, inputs, settings, budgets)
     @objective(m, Min, lhs); optimize!(m)
@@ -226,7 +226,7 @@ end
         a, c = repeat([200.0 20.0], 2), zeros(2, 2, 3)
         c[:, 1, 1] .= -40.0
         tc = ToyCost(a, c)
-        p = inputs["Demand scenario probabilities"]
+        p = scenario_probabilities(inputs)
         budgets = Dict{String,Any}("System_Expected" => 30.0)
         plans = [cov_solve("p$i", x, tc, p, 1, inputs) for (i, x) in enumerate(([4.5, 0.0, 1.0], [6.0, 0.0, 0.0], [5.0, 0.0, 3.0]))]
         Vc = verified_plans(plans, budgets, inputs, settings)

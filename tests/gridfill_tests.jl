@@ -130,25 +130,25 @@ end
     @testset "Pool cuts match the same cuts built from (θ, β, x)" begin
         settings = load_settings(joinpath(@__DIR__, "..", "inputs", "Inputs_2z_7tech"))
         scale = settings["Scaling factor cost"]
-        S, F = 5, 4                                 # 20 scenarios, flattened (s,f) column-major
+        N = 20                                      # scenarios
         MP = Model()
         @variable(MP, x[1:3] >= 0); @variable(MP, x_line[1:1] >= 0)
-        @variable(MP, alpha[1:S, 1:F, 1:1, 1:1] >= 0)     # one block per scenario
+        @variable(MP, alpha[1:N, 1:1] >= 0)     # one block per scenario
         pool = CutPool(settings)
-        cb_ref = CutBank(S * F, 4)
+        cb_ref = CutBank(N, 4)
         for (it, fs) in enumerate(bank[1:6])
             add_final_solve!(cb_ref, fs)
-            θ = reshape(fs.θ ./ scale, S, F, 1, 1); β = reshape(fs.β ./ scale, 4, S, F, 1, 1)
+            θ, β = fs.θ ./ scale, fs.β ./ scale
             xp = fs.x
-            opt = @constraint(MP, [s in 1:S, f in 1:F, k in 1:1, b in 1:1], alpha[s,f,k,b] >= θ[s,f,k,b] + sum(β[r,s,f,k,b]*(x[r] - xp[r]) for r in 1:3) + β[4,s,f,k,b]*(x_line[1] - xp[4]), base_name = "optimality_cut_t_$(it)_")
+            opt = @constraint(MP, [ω in 1:N, b in 1:1], alpha[ω,b] >= θ[ω] + sum(β[r,ω]*(x[r] - xp[r]) for r in 1:3) + β[4,ω]*(x_line[1] - xp[4]), base_name = "optimality_cut_t_$(it)_")
             add_cuts!(pool, Dict(name(c) => c for c in vec(opt)))
         end
         # Archive half of them: both the live and the archived path are read
         to_archive = [n for n in keys(pool.live) if occursin("_t_2_", n) || occursin("_t_5_", n)]
         _archive!(pool, MP, to_archive)
-        table = append_pool_cuts!(CutTable(S * F, 4, 1), pool, MP, settings)
+        table = append_pool_cuts!(CutTable(N, 4, 1), pool, MP, settings)
         cb_pool = table_cut_bank(table)
-        @test n_cuts(cb_pool) == n_cuts(cb_ref) == 6 * S * F
+        @test n_cuts(cb_pool) == n_cuts(cb_ref) == 6 * N
         @test sort(table.sources) == ["t"] && all(all(b .== 0) for b in table.batch)
         # slopes = false reads the same rows, for the skipped count only
         cuts_full, skipped = pool_optimality_cuts(pool, MP, settings)

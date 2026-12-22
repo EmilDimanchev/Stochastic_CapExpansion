@@ -26,9 +26,7 @@ function build_planning_model(inputs, settings; risk_aversion_weight = 0.5)
     crm_flag = settings["CRM flag"]
 
     cost_inv = inputs["Investment costs"]
-    P = inputs["Demand scenario probabilities"]
-    P_f = inputs["Gas price scenario probabilities"]
-    P_k = inputs["Weather scenario probabilities"]
+    p = scenario_probabilities(inputs)
 
     scaling_factor_cost = settings["Scaling factor cost"]
     cost_inv = cost_inv./scaling_factor_cost
@@ -39,9 +37,7 @@ function build_planning_model(inputs, settings; risk_aversion_weight = 0.5)
     # ~~~
 
     # Sets
-    S = size(P)[1] # number of demand scenarios
-    F = size(P_f)[1] # number of gas price scenarios
-    K = size(P_k)[1] # number of weather scenarios
+    N = length(p) # number of scenarios
     G = inputs["Number of generation resources"]
     O =  inputs["Number of storage resources"]
     R = G + O
@@ -77,13 +73,13 @@ function build_planning_model(inputs, settings; risk_aversion_weight = 0.5)
     # subproblem_blocks). Each block gets its own optimality cuts (add_optimality_cuts!), and a
     # scenario's estimate is the sum over its blocks. docs/benders_block_cuts.pdf has the math.
     B = length(subproblem_blocks(inputs, settings))
-    @variable(MP, alpha[s in 1:S, f in 1:F, k in 1:K, b in 1:B] >= 0)
-    @expression(MP, scenario_alpha[s in 1:S, f in 1:F, k in 1:K], sum(alpha[s,f,k,b] for b in 1:B))
+    @variable(MP, alpha[ω in 1:N, b in 1:B] >= 0)
+    @expression(MP, scenario_alpha[ω in 1:N], sum(alpha[ω,b] for b in 1:B))
 
 
     # Cost Expressions
     @expression(MP, inv_cost, sum(x[r]*cost_inv[r] for r in 1:R) + sum(x_line[l]*capex_line[l] for l in 1:L))
-    @expression(MP, expected_alpha, sum(P[s]*P_f[f]*P_k[k]*scenario_alpha[s,f,k] for s in 1:S, f in 1:F, k in 1:K))
+    @expression(MP, expected_alpha, sum(p[ω]*scenario_alpha[ω] for ω in 1:N))
     @expression(MP, exp_sys_cost, expected_alpha + inv_cost)
     if risk_aversion_flag
         add_risk_terms!(MP, inputs, settings)
@@ -118,34 +114,30 @@ end
 objective_risk_weight(MP::Model) = get(MP.ext, :objective_risk_weight, nothing)
 
 function add_risk_terms!(MP::Model, inputs, settings)
-    P = inputs["Demand scenario probabilities"]
-    P_f = inputs["Gas price scenario probabilities"]
-    P_k = inputs["Weather scenario probabilities"]
+    p = scenario_probabilities(inputs)
 
-    S = size(P)[1] # number of demand scenarios
-    F = size(P_f)[1] # number of gas price scenarios
-    K = size(P_k)[1] # number of weather scenarios
+    N = length(p) # number of scenarios
 
     # CVaR parameters
     Ψ = settings["Value-at-Risk percent"] 
 
     # Auxiliary variables for CVaR
-    @variable(MP, u[s in 1:S, f in 1:F, k in 1:K] >= 0) # loss relative to VaR, $/MW
+    @variable(MP, u[ω in 1:N] >= 0) # loss relative to VaR, $/MW
     @variable(MP, ζ) # VaR variable, $/MW
     
     # CVaR definition constraint: u is each scenario's cost estimate above VaR. Tied to the block cost
     # estimates (scenario_alpha), so CVaR sees every block cut and no CVaR cut rows are needed. With
     # alpha >= 0 this also covers the old u >= -ζ row. See docs/benders_block_cuts.pdf.
-    @constraint(MP, cvar_tail[s in 1:S, f in 1:F, k in 1:K], MP[:u][s,f,k] >= MP[:scenario_alpha][s,f,k] - MP[:ζ])
+    @constraint(MP, cvar_tail[ω in 1:N], MP[:u][ω] >= MP[:scenario_alpha][ω] - MP[:ζ])
     
     # Accounting for risk in the objective function
-    @expression(MP, cvar_term, ζ + 1/Ψ*sum(P[s]*P_f[f]*P_k[k]*u[s,f,k] for s in 1:S, f in 1:F, k in 1:K))
+    @expression(MP, cvar_term, ζ + 1/Ψ*sum(p[ω]*u[ω] for ω in 1:N))
 
 end
 
 # One optimality cut per subproblem (scenario × time block) at the capacity point (x_prev, x_prev_line):
-#     coeff·alpha[s,f,k,b] >= θ_b + β_bᵀ(x − x_prev) + β_line_bᵀ(x_line − x_prev_line)
-# SP_obj and coeffs are S × F × K × B, cap_dual R × S × F × K × B, line_dual L × S × F × K × B, all
+#     coeff·alpha[ω,b] >= θ_b + β_bᵀ(x − x_prev) + β_line_bᵀ(x_line − x_prev_line)
+# SP_obj and coeffs are Ω × B, cap_dual R × Ω × B, line_dual L × Ω × B, all
 # unscaled (the "Block ..." terms of run_all_subproblems). A block that didn't solve has coeff 0, so
 # its row carries no information. CVaR needs no rows of its own: cvar_tail ties u to the alphas.
 # The master's capacity variables in [x; x_line] order: the order of every plan, cut slope and direction
@@ -153,12 +145,11 @@ capacity_variables(MP::Model) = vcat(vec(collect(MP[:x])), vec(collect(MP[:x_lin
 
 function add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_line, coeffs, inputs, settings, iteration, case)
     scaling_factor_cost = settings["Scaling factor cost"]
-    S, F, K, B = size(MP[:alpha])
-    size(SP_obj) == (S, F, K, B) || error("add_optimality_cuts!: SP_obj is $(size(SP_obj)), the master's alpha is $((S, F, K, B)).")
+    size(SP_obj) == size(MP[:alpha]) || error("add_optimality_cuts!: SP_obj is $(size(SP_obj)), the master's alpha is $(size(MP[:alpha])).")
     R = length(MP[:x])
     L = length(MP[:x_line])
 
-    # The row of subproblem (s,f,k,b), with slopes g (capacity and line duals) taken at x̂ = (x_prev, x_prev_line):
+    # The row of subproblem (ω,b), with slopes g (capacity and line duals) taken at x̂ = (x_prev, x_prev_line):
     #   coeff·alpha - g'x >= SP_obj - g'x̂
     x_vars, alpha_vars = index.(capacity_variables(MP)), index.(MP[:alpha])
     x_hat = vcat(x_prev, x_prev_line)
@@ -424,7 +415,7 @@ function write_outputs(MP, settings; risk_aversion_weight=0.5)
     output["Capacity"] = value.(MP[:x])
     output["Line expansion"] = value.(MP[:x_line])
     output["Alpha"] = value.(MP[:scenario_alpha]).*scaling_factor_cost   # per scenario (sum over blocks)
-    output["Block alpha"] = value.(MP[:alpha]).*scaling_factor_cost      # S × F × K × B
+    output["Block alpha"] = value.(MP[:alpha]).*scaling_factor_cost      # Ω × B
     output["Inv_cost"] = value(MP[:inv_cost])*scaling_factor_cost
     output["Expected alpha"] = value(MP[:expected_alpha])*scaling_factor_cost
     output["Expected System Cost"] = value.(MP[:exp_sys_cost])*scaling_factor_cost

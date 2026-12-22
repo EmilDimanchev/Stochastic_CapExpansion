@@ -31,7 +31,7 @@ end
     R, scale_demand = length(inputs["Resources"]), settings["Scaling factor demand"]
     with_loss(loss) = merge(inputs, Dict{String,Any}("Line losses" => [loss]))
     hours = inputs["Set of first periods"][1]:inputs["Set of last periods"][2]
-    build(loss; settings = settings) = build_subproblem(with_loss(loss), settings, [1, 1, 1]; hours = hours)
+    build(loss; settings = settings) = build_subproblem(with_loss(loss), settings, 1; hours = hours)
     solve!(SP, loss, x, x_line; settings = settings) = (set_subproblem_capacity!(SP, x, x_line); run_subproblem(SP, with_loss(loss), settings; minimal_payload = false))
 
     # All capacity in one zone, so the line has to carry power: into zone 2 (forward or reverse, whichever the zone
@@ -126,7 +126,7 @@ end
         loss, crm_settings = 0.05, merge(settings, Dict{String,Any}("CRM flag" => crm))
         crm_inputs = crm == settings["CRM flag"] ? inputs : load_input_data(folder, crm_settings)
         lossy = merge(crm_inputs, Dict{String,Any}("Line losses" => [loss]))
-        build_one() = build_subproblem(lossy, crm_settings, [1, 1, 1]; hours = hours)
+        build_one() = build_subproblem(lossy, crm_settings, 1; hours = hours)
         run!(SP, (x, l)) = (set_subproblem_capacity!(SP, x, l); run_subproblem(SP, lossy, crm_settings; minimal_payload = true))
         rng = MersenneTwister(5)
         points = [(peak*s .* rand(rng, R) .* (rand(rng, R) .< 0.7), 0.2*peak .* rand(rng, 1)) for s in (0.1, 0.3, 0.6) for _ in 1:4]

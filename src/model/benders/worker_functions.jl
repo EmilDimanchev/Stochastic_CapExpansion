@@ -3,8 +3,8 @@ using Distributed, DistributedArrays, JuMP, Gurobi
 
 #==========
 
-build_all_subproblems returns a SubproblemSet: one model per demand, gas and weather scenario and
-per time block b (S × F × K × B). "Subproblems per scenario" in settings sets B, and each block is
+build_all_subproblems returns a SubproblemSet: one model per scenario ω and
+per time block b (Ω × B). "Subproblems per scenario" in settings sets B, and each block is
 an equal run of whole representative periods (B = 1 is one subproblem per scenario). No
 constraint links two periods (storage wraps and the energy limit apply within each period), so
 splitting a scenario into blocks is exact: its objective and duals are the sums over its blocks
@@ -20,8 +20,8 @@ subproblems (every worker, one capacity point) at a time, see SubproblemTurn.
 
 ==========#
 
-# (s, f, k, b): demand, gas and weather scenario, then time block
-const SubproblemKey = NTuple{4, Int}
+# (ω, b): scenario (a row of inputs["Scenarios"]), then time block
+const SubproblemKey = NTuple{2, Int}
 # On each worker: its own subproblem models, and the inputs and settings they were built with
 const WORKER_SP_CACHE = Dict{SubproblemKey, Model}()
 const WORKER_DATA_CACHE = Dict{Symbol, Any}()
@@ -56,14 +56,14 @@ with_turn(f, ::Nothing) = f()
 
 # Handle to the subproblems from one build_all_subproblems call
 struct SubproblemSet
-    dims::NTuple{4, Int}                    # (S, F, K, B)
-    models::Union{Array{Model,4}, Nothing}  # main-process models, or nothing when they live on the workers
+    dims::NTuple{2, Int}                    # (Ω, B)
+    models::Union{Matrix{Model}, Nothing}   # main-process models, or nothing when they live on the workers
     build_id::Int                           # MASTER_BUILD_ID of a worker build (0 for a main-process set)
     owners::Dict{Int, Vector{SubproblemKey}} # worker pid => the subproblems it holds (empty for a main-process set)
     turn::Union{SubproblemTurn, Nothing}    # taken for every round when several processes solve this set, else nothing
 end
 
-SubproblemSet(dims, models::Array{Model,4}) = SubproblemSet(dims, models, 0, Dict{Int, Vector{SubproblemKey}}(), nothing)
+SubproblemSet(dims, models::Matrix{Model}) = SubproblemSet(dims, models, 0, Dict{Int, Vector{SubproblemKey}}(), nothing)
 SubproblemSet(dims, owners::Dict, build_id::Int) = SubproblemSet(dims, nothing, build_id, owners, nothing)
 # The same worker set for a process that shares the workers with others
 shared_subproblems(SPs::SubproblemSet, turn::SubproblemTurn) = SubproblemSet(SPs.dims, SPs.models, SPs.build_id, SPs.owners, turn)
@@ -73,8 +73,8 @@ Base.size(SPs::SubproblemSet, d::Integer) = SPs.dims[d]
 Base.length(SPs::SubproblemSet) = prod(SPs.dims)
 Base.CartesianIndices(SPs::SubproblemSet) = CartesianIndices(SPs.dims)
 on_workers(SPs::SubproblemSet) = SPs.models === nothing
-# Demand, gas and weather scenario counts (S, F, K), without the time blocks
-scenario_dims(SPs::SubproblemSet) = SPs.dims[1:3]
+# Number of scenarios, without the time blocks
+n_scenarios(SPs::SubproblemSet) = SPs.dims[1]
 
 # Seconds this process waited for its turn before its last round; nothing for a set it doesn't share
 turn_wait(SPs::SubproblemSet) = SPs.turn === nothing ? nothing : SPs.turn.waited
@@ -129,6 +129,14 @@ function _set_worker_problem_data!(inputs, settings, build_id::Int)
     return nothing
 end
 
+# Every worker is sent all the hourly inputs, but only building needs them: afterwards each subproblem has its
+# own slice. With 15 weather years of the 16-zone case they'd be ~100 MB on every worker.
+function _drop_worker_hourly_inputs!()
+    WORKER_DATA_CACHE[:inputs] = filter(((name, _),) -> !(name in ("Demand", "Generation availability")), WORKER_DATA_CACHE[:inputs])
+    GC.gc()
+    return nothing
+end
+
 function _clear_worker_subproblem_cache!()
     empty!(WORKER_SP_CACHE)
     GC.gc(false)
@@ -137,8 +145,8 @@ end
 
 function _build_and_cache_subproblem!(scenario_key::SubproblemKey)
     inputs, settings = WORKER_DATA_CACHE[:inputs], WORKER_DATA_CACHE[:settings]
-    s, f, k, b = scenario_key
-    SP = build_subproblem(inputs, settings, [s, f, k]; hours = subproblem_blocks(inputs, settings)[b])
+    ω, b = scenario_key
+    SP = build_subproblem(inputs, settings, ω; hours = subproblem_blocks(inputs, settings)[b])
     WORKER_SP_CACHE[scenario_key] = SP
     return nothing
 end
@@ -179,20 +187,18 @@ function subproblem_blocks(inputs, settings)
     return [first_hours[first(p)]:last_hours[last(p)] for p in Iterators.partition(1:n_periods, per_block)]
 end
 
-# Builds every subproblem (S × F × K scenarios × B time blocks) and returns their SubproblemSet. In
+# Builds every subproblem (Ω scenarios × B time blocks) and returns their SubproblemSet. In
 # parallel (with "Parallel flag" and workers running) each worker builds and keeps its share, assigned
 # round-robin; otherwise, or for a single scenario, they're built on the main process.
 function build_all_subproblems(inputs, settings)
-    S = inputs["Number of demand scenarios"]
-    F = inputs["Number of gas price scenarios"]
-    K = inputs["Number of weather scenarios"]
+    Ω = n_scenarios(inputs)
     blocks = subproblem_blocks(inputs, settings)
     B = length(blocks)
     # A single scenario stays on the main process even when it has several blocks: a parallel build
     # clears every worker's cache, which would drop a stochastic set already living there
     # (run_base_mga builds its one-scenario set after the full one).
-    if settings["Parallel flag"] && nworkers() > 0 && (S > 1 || F > 1 || K > 1)
-        @info "Building $(S*F*K) scenarios × $(B) time blocks in parallel using $(nworkers()) distributed workers..."
+    if settings["Parallel flag"] && nworkers() > 0 && Ω > 1
+        @info "Building $Ω scenarios × $(B) time blocks in parallel using $(nworkers()) distributed workers..."
         pids = workers()
         build_id = (MASTER_BUILD_ID[] += 1)
         @sync for pid in pids
@@ -202,22 +208,25 @@ function build_all_subproblems(inputs, settings)
             end
         end
         # Round-robin over (scenario, block), so one scenario's blocks are spread across workers
-        scenario_keys = vec([(s, f, k, b) for s in 1:S, f in 1:F, k in 1:K, b in 1:B])
+        scenario_keys = vec([(ω, b) for ω in 1:Ω, b in 1:B])
         owners = Dict(pid => scenario_keys[w:length(pids):end] for (w, pid) in enumerate(pids) if w <= length(scenario_keys))
         @sync for (pid, owned) in owners
             @async for key in owned
                 remotecall_wait(_build_and_cache_subproblem!, pid, key)
             end
         end
-        return SubproblemSet((S, F, K, B), owners, build_id)
+        @sync for pid in pids
+            @async remotecall_wait(_drop_worker_hourly_inputs!, pid)
+        end
+        return SubproblemSet((Ω, B), owners, build_id)
     else
         if settings["Parallel flag"] && nworkers() == 0
             @warn("Parallel flag is true but no distributed workers are available. Falling back to serial subproblem build.")
-        elseif (S == 1 && F == 1 && K == 1)
+        elseif Ω == 1
             log_detail("One scenario selected, building its $(B) time block(s) on this process")
         end
-        models = [build_subproblem(inputs, settings, [s,f,k]; hours = blocks[b]) for s in 1:S, f in 1:F, k in 1:K, b in 1:B]
-        return SubproblemSet((S, F, K, B), models)
+        models = [build_subproblem(inputs, settings, ω; hours = blocks[b]) for ω in 1:Ω, b in 1:B]
+        return SubproblemSet((Ω, B), models)
     end
 end
 
@@ -301,14 +310,9 @@ function net_line_imports(ED::Model, inputs)
     return imports
 end
 
-# The SP works on hours (a whole number of representative periods, see subproblem_blocks), indexed
+# The subproblem of scenario ω. It works on hours (a whole number of representative periods, see subproblem_blocks), indexed
 # locally as 1:length(hours). Each period keeps its own storage wrap and energy limit.
-function build_subproblem(inputs, settings, scenario_index::AbstractVector; hours::UnitRange{Int} = 1:inputs["Number of periods"])
-    # Set Scenario index
-    s = scenario_index[1]
-    f = scenario_index[2]
-    k = scenario_index[3]
-
+function build_subproblem(inputs, settings, ω::Int; hours::UnitRange{Int} = 1:inputs["Number of periods"])
     # Periods inside the block, as local hour indices. A block that cuts through a period would
     # break that period's storage wrap and energy limit, and the split would no longer be exact.
     all_first, all_last = inputs["Set of first periods"], inputs["Set of last periods"]
@@ -316,11 +320,13 @@ function build_subproblem(inputs, settings, scenario_index::AbstractVector; hour
     block_periods = findall(i -> all_first[i] >= first(hours) && all_last[i] <= last(hours), eachindex(all_first))
     offset = first(hours) - 1
 
-    demand_scenario = inputs["Demand"][hours,:,k]
-    variable_costs_scenario = inputs["Variable costs"][:,f]
+    scenarios = inputs["Scenarios"]
+    k = scenarios.weather[ω]
+    demand_scenario = scenario_demand_profile(inputs, ω, hours)
+    variable_costs_scenario = inputs["Variable costs"][:,ω]
     availability_scenario = inputs["Generation availability"][hours,:,k]
     period_weights_scenario = inputs["Period weights"][hours,k]
-    demand_adder_scenario = inputs["Demand adders"][s,:]
+    demand_adder_scenario = scenarios.demand_block[:,ω]
 
      # Numerical settings
     scaling_factor_demand = settings["Scaling factor demand"]
@@ -710,25 +716,22 @@ function merge_block_results(outs::AbstractVector)
     return merge!(merged, block_terms)
 end
 
-# The per-block cut terms of a run_all_subproblems result (S × F × K), as the arrays
-# add_optimality_cuts! takes: objective and coeff S × F × K × B, capacity duals R × S × F × K × B,
-# line duals L × S × F × K × B. All unscaled.
-function block_cut_terms(outputs_sp::AbstractArray{<:AbstractDict,3})
-    S, F, K = size(outputs_sp)
+# The per-block cut terms of a run_all_subproblems result (Ω), as the arrays
+# add_optimality_cuts! takes: objective and coeff Ω × B, capacity duals R × Ω × B,
+# line duals L × Ω × B. All unscaled.
+function block_cut_terms(outputs_sp::AbstractVector{<:AbstractDict})
+    Ω = length(outputs_sp)
     B = length(outputs_sp[1]["Block SP objective"])
     R, L = size(outputs_sp[1]["Block capacity dual"], 1), size(outputs_sp[1]["Block line dual"], 1)
-    objective = [outputs_sp[s,f,k]["Block SP objective"][b] for s in 1:S, f in 1:F, k in 1:K, b in 1:B]
-    coeff = [outputs_sp[s,f,k]["Block coeff"][b] for s in 1:S, f in 1:F, k in 1:K, b in 1:B]
-    capacity_dual = [outputs_sp[s,f,k]["Block capacity dual"][r,b] for r in 1:R, s in 1:S, f in 1:F, k in 1:K, b in 1:B]
-    line_dual = [outputs_sp[s,f,k]["Block line dual"][l,b] for l in 1:L, s in 1:S, f in 1:F, k in 1:K, b in 1:B]
+    objective = [outputs_sp[ω]["Block SP objective"][b] for ω in 1:Ω, b in 1:B]
+    coeff = [outputs_sp[ω]["Block coeff"][b] for ω in 1:Ω, b in 1:B]
+    capacity_dual = [outputs_sp[ω]["Block capacity dual"][r,b] for r in 1:R, ω in 1:Ω, b in 1:B]
+    line_dual = [outputs_sp[ω]["Block line dual"][l,b] for l in 1:L, ω in 1:Ω, b in 1:B]
     return (objective = objective, capacity_dual = capacity_dual, line_dual = line_dual, coeff = coeff)
 end
 
-# Per-block results (S × F × K × B) to per-scenario results (S × F × K)
-function merge_block_results(block_results::Array{<:Any,4})
-    S, F, K, _ = size(block_results)
-    return [merge_block_results(view(block_results, s, f, k, :)) for s in 1:S, f in 1:F, k in 1:K]
-end
+# Per-block results (Ω × B) to per-scenario results (Ω)
+merge_block_results(block_results::AbstractMatrix) = [merge_block_results(blocks) for blocks in eachrow(block_results)]
 
 # Blocking garbage collection on every process (main and workers) after a round of subproblem solves.
 # Like `@everywhere GC.gc()`, it returns only once every process is done, so no process starts the
@@ -792,14 +795,14 @@ end
 
 # Solves every subproblem at one capacity point (capacity: resources, capacity_line: lines, MW), each
 # on the worker that holds it or on the main process, and returns one merged result per scenario
-# (S × F × K, see merge_block_results). With minimal_payload, results hold only the objective and the
+# (Ω, see merge_block_results). With minimal_payload, results hold only the objective and the
 # capacity and line duals, which is all a Benders iteration needs.
 function run_all_subproblems(SPs::SubproblemSet, inputs, settings, capacity::Vector{Float64},
         capacity_line::Vector{Float64};
         minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
 
     on_workers(SPs) && return only(run_subproblems_batch(SPs, inputs, settings, [capacity], [capacity_line]; minimal_payload = minimal_payload))
-    scenario_dims(SPs) == (1, 1, 1) && log_detail("One scenario loaded, running on this process")
+    n_scenarios(SPs) == 1 && log_detail("One scenario loaded, running on this process")
     set_capacity_parameters!(SPs, capacity, capacity_line)
     return merge_block_results([run_subproblem(SP, inputs, settings; minimal_payload = minimal_payload) for SP in SPs.models])
 end
@@ -809,7 +812,7 @@ end
 # own subproblems, so no two in-flight calls share a cached model and no per-point GC/dispatch.
 # When other processes solve this set too (SPs.turn), the whole round, the workers' garbage collection
 # included, happens in this process's turn.
-# Returns one S × F × K results array per point, identical to run_all_subproblems' output.
+# Returns one results vector (Ω) per point, identical to run_all_subproblems' output.
 function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities::Vector{Vector{Float64}},
         capacity_lines::Vector{Vector{Float64}};
         minimal_payload::Bool=get(settings, "Minimal worker payload flag", true))
@@ -819,7 +822,7 @@ function run_subproblems_batch(SPs::SubproblemSet, inputs, settings, capacities:
         return [run_all_subproblems(SPs, inputs, settings, capacities[i], capacity_lines[i]; minimal_payload=minimal_payload) for i in 1:n]
     end
     _check_worker_set(SPs)
-    block_results = [Array{Dict{String, Any},4}(undef, size(SPs)...) for _ in 1:n]
+    block_results = [Matrix{Dict{String, Any}}(undef, size(SPs)...) for _ in 1:n]
     with_turn(SPs.turn) do
         @sync for (pid, scenario_keys) in SPs.owners
             @async begin

@@ -19,15 +19,10 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
                            eval_SPs = [], cvar_eval = nothing, ev_eval = nothing)
 
     # Parameters
-    P_s = inputs["Demand scenario probabilities"]
-    P_f = inputs["Gas price scenario probabilities"]
-    P_k = inputs["Weather scenario probabilities"]
-    Ω = settings["Risk aversion weight"]
+    scenarios = inputs["Scenarios"]
+    w = settings["Risk aversion weight"]
 
     # Sets
-    S = size(P_s)[1] # number of demand scenarios
-    F = size(P_f)[1] # number of fuel cost scenarios
-    K = size(P_k)[1] # number of weather scenarios
     L = inputs["Number of lines"]
     Z = inputs["Number of zones"]
     line_names = collect("Line " .* string.(1:L))
@@ -39,19 +34,11 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
 
     # ----- Base (in-sample) system cost / emissions / prices -----
     system_cost = ev + tot_inv_cost
-    sys_cost_risk = tot_inv_cost + Ω*ev + (1-Ω)*cvar
+    sys_cost_risk = tot_inv_cost + w*ev + (1-w)*cvar
 
     # Average price in each zone, weighted by representative period
-    prices_by_zone_exp = sum(P_s[s]*P_f[f]*P_k[k]*average_prices(SPs_output[s,f,k]) for s in 1:S, f in 1:F, k in 1:K)
+    prices_by_zone_exp, cost_by_zone_exp, co2_by_zone_exp, co2_exp = expected_results(SPs_output, scenarios.p)
     prices_exp = sum(prices_by_zone_exp)/Z   # simple average of the zones
-
-    cost_by_zone_base = collect(SPs_output[s,f,k]["Cost by zone"] for s in 1:S, f in 1:F, k in 1:K)
-    CO2_by_zone_base = collect(SPs_output[s,f,k]["Emissions by zone"] for s in 1:S, f in 1:F, k in 1:K)
-    cost_by_zone_exp = sum(P_s[s]*P_f[f]*P_k[k]*cost_by_zone_base[s,f,k] for s in 1:S, f in 1:F, k in 1:K)
-    co2_by_zone_exp = sum(P_s[s]*P_f[f]*P_k[k]*CO2_by_zone_base[s,f,k] for s in 1:S, f in 1:F, k in 1:K)
-
-    co2 = collect(SPs_output[s,f,k]["Emissions"] for s in 1:S, f in 1:F, k in 1:K)
-    co2_exp = sum(P_s[s]*P_f[f]*P_k[k]*co2[s,f,k] for s in 1:S, f in 1:F, k in 1:K)
 
     df_syscost = DataFrame(Investment_Cost = tot_inv_cost, EV_SystemCost = system_cost, CVaR_SystemCost = sys_cost_risk,
                             CVaR_OpCost = cvar, EV_OpCost = ev, Expected_Power_Price = prices_exp)
@@ -66,14 +53,7 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
     # One column per scenario (and zone, for prices): off by default, since the outcome file
     # (Write_outcomes.jl) holds the same data and more in a fraction of the space
     if settings["Per-scenario Summary columns"]
-        for s in 1:S, f in 1:F, k in 1:K
-            insertcols!(df_emissions, string("Emissions_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["Emissions"])
-            insertcols!(df_syscost, string("OperatingCost_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["SP objective"])
-            insertcols!(df_syscost, string("NSE_D_", s, "_F_", f, "_W_", k) => SPs_output[s,f,k]["Non-served energy"])
-            for z in 1:Z
-                insertcols!(df_syscost, string("avgPowerPrice_by_zone_D_", s, "_F_", f, "_W_", k, "_Zone", z) => average_prices(SPs_output[s,f,k])[z])
-            end
-        end
+        add_scenario_columns!(df_syscost, df_emissions, SPs_output, scenarios.label, "", Z)
     end
 
     # ----- Out-of-sample eval columns, only when eval_SPs is supplied -----
@@ -81,26 +61,13 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
         cvar_eval === nothing && error("cvar_eval must be provided when eval_SPs is non-empty")
         ev_eval === nothing && error("ev_eval must be provided when eval_SPs is non-empty")
 
-        P_s_eval = inputs["Full Demand scenario probabilities"]
-        P_f_eval = inputs["Full Gas price scenario probabilities"]
-        P_k_eval = inputs["Full Weather scenario probabilities"]
-        S_eval = size(P_s_eval)[1]
-        F_eval = size(P_f_eval)[1]
-        K_eval = size(P_k_eval)[1]
+        eval_scenarios = inputs["Evaluation scenarios"]
 
         system_cost_eval = ev_eval + tot_inv_cost
-        sys_cost_risk_eval = tot_inv_cost + Ω*ev_eval + (1-Ω)*cvar_eval
+        sys_cost_risk_eval = tot_inv_cost + w*ev_eval + (1-w)*cvar_eval
 
-        prices_by_zone_eval_exp = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*average_prices(eval_SPs[s,f,k]) for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
+        prices_by_zone_eval_exp, cost_by_zone_eval_exp, co2_by_zone_eval_exp, co2_exp_eval = expected_results(eval_SPs, eval_scenarios.p)
         prices_exp_eval = sum(prices_by_zone_eval_exp)/Z
-
-        cost_by_zone_eval = collect(eval_SPs[s,f,k]["Cost by zone"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-        CO2_by_zone_eval = collect(eval_SPs[s,f,k]["Emissions by zone"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-        cost_by_zone_eval_exp = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*cost_by_zone_eval[s,f,k] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-        co2_by_zone_eval_exp = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*CO2_by_zone_eval[s,f,k] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-
-        co2_eval = collect(eval_SPs[s,f,k]["Emissions"] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
-        co2_exp_eval = sum(P_s_eval[s]*P_f_eval[f]*P_k_eval[k]*co2_eval[s,f,k] for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval)
 
         insertcols!(df_syscost, :EV_SystemCost_Eval => system_cost_eval)
         insertcols!(df_syscost, :CVaR_SystemCost_Eval => sys_cost_risk_eval)
@@ -116,18 +83,30 @@ function make_results_dfs(cap::AbstractVector, line_cap::AbstractVector, tot_inv
         end
 
         if settings["Per-scenario Summary columns"]
-            for s in 1:S_eval, f in 1:F_eval, k in 1:K_eval
-                insertcols!(df_emissions, string("Emissions_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["Emissions"])
-                insertcols!(df_syscost, string("OperatingCost_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["SP objective"])
-                insertcols!(df_syscost, string("NSE_Eval_D_", s, "_F_", f, "_W_", k) => eval_SPs[s,f,k]["Non-served energy"])
-                for z in 1:Z
-                    insertcols!(df_syscost, string("avgPowerPrice_by_zone_Eval_D_", s, "_F_", f, "_W_", k, "_Zone", z) => average_prices(eval_SPs[s,f,k])[z])
-                end
-            end
+            add_scenario_columns!(df_syscost, df_emissions, eval_SPs, eval_scenarios.label, "Eval_", Z)
         end
     end
 
     return df_cap, df_syscost, df_emissions
+end
+
+# Expected values over scenarios with probabilities p: average price, operating cost and emissions by zone, and
+# total emissions
+function expected_results(outputs, p)
+    expected(value) = sum(p[ω]*value(outputs[ω]) for ω in eachindex(p))
+    return expected(average_prices), expected(o -> o["Cost by zone"]), expected(o -> o["Emissions by zone"]), expected(o -> o["Emissions"])
+end
+
+# Adds one emissions, operating cost and unserved energy column per scenario, and one price column per scenario and zone
+function add_scenario_columns!(df_syscost, df_emissions, outputs, labels, prefix::String, Z::Int)
+    for (label, output) in zip(labels, outputs)
+        insertcols!(df_emissions, "Emissions_$(prefix)$(label)" => output["Emissions"])
+        insertcols!(df_syscost, "OperatingCost_$(prefix)$(label)" => output["SP objective"])
+        insertcols!(df_syscost, "NSE_$(prefix)$(label)" => output["Non-served energy"])
+        for z in 1:Z
+            insertcols!(df_syscost, "avgPowerPrice_by_zone_$(prefix)$(label)_Zone$(z)" => average_prices(output)[z])
+        end
+    end
 end
 
 function make_results_mapping_dfs(MP_output::Dict, SPs_output, cvar, ev, inputs::Dict, settings::Dict;
@@ -173,15 +152,9 @@ function write_case_files(results::Dict, inputs::Dict, settings::Dict, results_f
     SPs_output = results["SPs"]
 
     # Parameters needed for the raw scenario time-series output below
-    P_s = inputs["Demand scenario probabilities"]
-    P_f = inputs["Gas price scenario probabilities"]
-    P_k = inputs["Weather scenario probabilities"]
     time_index = inputs["Time index"]
     resources = inputs["Generation resources"]
 
-    S = size(P_s)[1] # number of demand scenarios
-    F = size(P_f)[1] # number of fuel cost scenarios
-    K = size(P_k)[1] # number of weather scenarios
     Z = inputs["Number of zones"]
 
     if Sys.isunix()
@@ -206,23 +179,19 @@ function write_case_files(results::Dict, inputs::Dict, settings::Dict, results_f
     CSV.write(joinpath(results_folder, "Convergence.csv"), DataFrame(data, names))
 
     if settings["Write all scenarios flag"]
-        write_raw_scenario_results(results_folder, sep, "", SPs_output, S, F, K, Z, time_index, resources)
+        write_raw_scenario_results(results_folder, sep, "", SPs_output, inputs["Scenarios"].label, Z, time_index, resources)
 
         # Written to separate, suffixed files rather than reusing generation.csv/price.csv/nse.csv
         # so the out-of-sample eval-SP results never overwrite the in-sample single/base-scenario ones.
         if eval_SPs != []
-            P_s_eval = inputs["Full Demand scenario probabilities"]
-            P_f_eval = inputs["Full Gas price scenario probabilities"]
-            P_k_eval = inputs["Full Weather scenario probabilities"]
-            S_eval, F_eval, K_eval = size(P_s_eval)[1], size(P_f_eval)[1], size(P_k_eval)[1]
-            write_raw_scenario_results(results_folder, sep, "_eval", eval_SPs, S_eval, F_eval, K_eval, Z, time_index, resources)
+            write_raw_scenario_results(results_folder, sep, "_eval", eval_SPs, inputs["Evaluation scenarios"].label, Z, time_index, resources)
         end
     end
 
 end
 
 function write_raw_scenario_results(results_folder::String, sep::String, suffix::String, scenario_source,
-        S::Int, F::Int, K::Int, Z::Int, time_index, resources)
+        labels::Vector{String}, Z::Int, time_index, resources)
     df_gen = DataFrame()
     insertcols!(df_gen, 1, :Time => time_index)
     df_price = DataFrame()
@@ -230,13 +199,14 @@ function write_raw_scenario_results(results_folder::String, sep::String, suffix:
     df_nse = DataFrame()
     insertcols!(df_nse, 1, :Time => time_index)
 
-    for s in 1:S, f in 1:F, k in 1:K
-        col_names = [string(i,"_D",s,"F",f,"W",k) for i in resources]
-        df_gen = hcat(df_gen, DataFrame(transpose(scenario_source[s,f,k]["Generation"]), col_names))
+    for (scenario, output) in zip(labels, scenario_source)
+        short = replace(scenario, "_" => "")     # D1F2W3
+        col_names = [string(i,"_",short) for i in resources]
+        df_gen = hcat(df_gen, DataFrame(transpose(output["Generation"]), col_names))
         for z in 1:Z
-            col_name = string("D",s,"F",f,"W",k,"Z",z)
-            insertcols!(df_price, col_name => scenario_source[s,f,k]["Power price"][:,z])
-            insertcols!(df_nse, col_name => scenario_source[s,f,k]["Load shedding"][:,z])
+            col_name = string(short,"Z",z)
+            insertcols!(df_price, col_name => output["Power price"][:,z])
+            insertcols!(df_nse, col_name => output["Load shedding"][:,z])
         end
     end
 

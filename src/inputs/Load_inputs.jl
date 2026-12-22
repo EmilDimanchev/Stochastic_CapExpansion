@@ -158,22 +158,17 @@ function load_input_data(inputs_path, settings)
         "Gas" => Dict("Values" => gas_prices, "Probabilities" => gas_probabilities),
         "Weather" => Dict("Values" => float.(selected), "Probabilities" => weather_probabilities,
                           "Source files" => library.source_files[selected]))
-    inputs["Demand scenario probabilities"] = demand_probabilities
-    inputs["Gas price scenario probabilities"] = gas_probabilities
-    inputs["Weather scenario probabilities"] = weather_probabilities
-    inputs["Number of demand scenarios"] = length(demand_probabilities)
-    inputs["Number of gas price scenarios"] = length(gas_probabilities)
-    inputs["Number of weather scenarios"] = length(weather_probabilities)
 
-    # Demand: T × Z × K from the library, plus a flat MW adder sized to each zone. A zone's reference
+    # Demand: T × Z × K × P (weather years, demand pathways), plus a flat MW adder sized to each zone. A zone's reference
     # peak is its lowest annual peak across the whole library, so it doesn't change with the selection.
     T = size(library.demand, 1)
     inputs["Time index"] = collect(1:T)
     inputs["Number of periods"] = T
-    inputs["Demand"] = library.demand[:, :, selected]
+    inputs["Demand"] = reshape(library.demand[:, :, selected], T, Z, length(selected), 1)
     reference_peak = [minimum(maximum(library.demand[:, z, k]) for k in axes(library.demand, 3)) for z in 1:Z]
     inputs["Demand reference peak"] = reference_peak
-    inputs["Demand adders"] = demand_fractions * reference_peak' # S × Z
+    scenarios = grid_scenarios(demand_fractions * reference_peak', gas_prices, demand_probabilities, gas_probabilities, weather_probabilities)
+    inputs["Scenarios"] = scenarios
 
     # Representative periods
     inputs["Number of representative periods"] = library.n_periods
@@ -196,11 +191,11 @@ function load_input_data(inputs_path, settings)
     carbon(row) = ismissing(row.Fuel) ? 0.0 : fuel_row(row.Fuel).Carbon_t_per_MMBtu * (1 - captured(row))
     heat_rates = [Float64(coalesce(technology_zone_value(technologies, "Heat_rate_MMBtu_per_MWh", t, z), 0.0)) for (t, z) in offered]
 
-    # $/MWh, G × F
+    # $/MWh, G × Ω
     inputs["Variable costs"] = [variable_cost(heat_rates[g],
-                                              fuel_price(technologies[resource_technology[g], :], price),
+                                              fuel_price(technologies[resource_technology[g], :], scenarios.gas_price[resource_zone[g], ω]),
                                               technologies.Variable_OM_per_MWh[resource_technology[g]])
-                                for g in 1:G, price in gas_prices]
+                                for g in 1:G, ω in eachindex(scenarios)]
     # Energy_limit_CF is optional: the share of full-capacity energy a technology can produce in each
     # representative period (see generation_energy_limit in the subproblem), by zone where Energy_limit_CF_z<N> has a
     # value. Blank or 1 means no limit.

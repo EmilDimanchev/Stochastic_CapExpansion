@@ -79,7 +79,7 @@ function test_cost_construction(test_index = "cost_construction")
     @assert isapprox(inputs["Investment costs"][gas+1] / inputs["Investment costs"][gas], 41700 / 40721; rtol = 1e-9)
 
     # Gas responds to the scenario price by heat rate; coal and nuclear don't move
-    gas_prices = inputs["Scenario selection"]["Gas"]["Values"]
+    gas_prices = inputs["Scenarios"].gas_price[1, :]
     resources = inputs["Generation resources"]
     @assert inputs["Variable costs"][findfirst(==("Gas-z1"), resources), :] ≈ 6.5 .* gas_prices .+ 3.9
     @assert inputs["Variable costs"][findfirst(==("Gas turbine-z2"), resources), :] ≈ 10.7 .* gas_prices .+ 4.25
@@ -212,7 +212,7 @@ function test_input_conversion(test_index = "input_conversion")
     technologies = CSV.read(joinpath(new, "Technologies.csv"), DataFrame)
     @assert all(technologies.Cost_multiplier_z2 .== 2.0)
     inputs = load_input_data(new, settings)
-    @assert size(inputs["Demand"]) == (48, 2, 2) && size(inputs["Variable costs"]) == (12, 3)
+    @assert size(inputs["Demand"]) == (48, 2, 2, 1) && size(inputs["Variable costs"]) == (12, 3 * 3 * 2)
 
     # Repeatable from the seed; a different seed changes only the synthetic data
     again = joinpath(root, "again")
@@ -268,7 +268,7 @@ function test_scenario_counts_end_to_end(test_index = "scenario_counts")
             settings["Scenarios"][name]["Count"] = count
         end
         inputs = load_input_data(INPUT_CHECK_FOLDER, settings)
-        @assert (inputs["Number of demand scenarios"], inputs["Number of gas price scenarios"], inputs["Number of weather scenarios"]) == counts
+        @assert last(inputs["Scenarios"].levels) == counts
         p = scenario_probabilities(inputs)
         @assert length(p) == prod(counts) && isapprox(sum(p), 1.0)
 
@@ -281,7 +281,7 @@ function test_scenario_counts_end_to_end(test_index = "scenario_counts")
             @assert output["coeff"] == 1 "scenario $index did not solve"
             output["SP objective"]
         end
-        low, high = solve([1, 1, 1]), solve(collect(counts))
+        low, high = solve(1), solve(prod(counts))
         @assert low > 0 && (counts == (1, 1, 1) ? low == high : high > low) "counts $counts: objective $low to $high"
     end
 
@@ -384,7 +384,7 @@ function test_genx_conversion(test_index = "genx_conversion")
 
     # Representative weeks stand for the whole year in every weather scenario
     @assert all(vec(sum(inputs["Period weights"], dims = 1)) .≈ 168 * 8)
-    @assert size(inputs["Demand"]) == (168 * 3, 3, 2)
+    @assert size(inputs["Demand"]) == (168 * 3, 3, 2, 1)
     source_load = CSV.read(joinpath(source, "Load_data.csv"), DataFrame)
     for k in 1:2, z in 1:3
         @assert isapprox(sum(inputs["Demand"][:, z, k] .* inputs["Period weights"][:, k]), sum(source_load[!, "Load_MW_z$z"]); rtol = 1e-3) "zone $z, year $k energy"
@@ -409,7 +409,7 @@ function test_genx_conversion(test_index = "genx_conversion")
     @assert all(inputs["Generation availability"][:, hydro, :] .≈ 0.8)
     limit_point = zeros(length(resources))
     limit_point[index("Hydro-z2")] = 500.0
-    limit_SP = build_subproblem(inputs, settings, [1, 1, 1])
+    limit_SP = build_subproblem(inputs, settings, 1)
     set_subproblem_capacity!(limit_SP, limit_point, zeros(inputs["Number of lines"]))
     limited = run_subproblem(limit_SP, inputs, settings; minimal_payload = true)
     @assert limited["coeff"] == 1
@@ -432,7 +432,7 @@ function test_genx_conversion(test_index = "genx_conversion")
     @assert limited["capacity dual"][index("Hydro-z2")] < 0 "more hydro should lower operating cost"
 
     # Existing lines carry power with no expansion: zone 1 is served by zone 2's hydro
-    SP = build_subproblem(inputs, settings, [1, 1, 1])
+    SP = build_subproblem(inputs, settings, 1)
     capacity = zeros(length(resources))
     capacity[index("Hydro-z2")] = 500.0
     set_subproblem_capacity!(SP, capacity, zeros(inputs["Number of lines"]))

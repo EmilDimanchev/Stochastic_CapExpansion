@@ -19,7 +19,7 @@ function test_gridfill_real_model(test_index = "gridfill_real")
     configure_parallel_workers!(settings)
     SPs = build_all_subproblems(inputs, settings)
     R, L = length(inputs["Resources"]), inputs["Number of lines"]
-    S, F, K = scenario_dims(SPs)
+    Ω = n_scenarios(SPs)
     p, α = scenario_probabilities(inputs), settings["Value-at-Risk percent"]
 
     MP = build_planning_model(inputs, settings; risk_aversion_weight = 0.5)
@@ -37,10 +37,10 @@ function test_gridfill_real_model(test_index = "gridfill_real")
         push!(solves, fs)
     end
     _archive!(pool, MP, [n for n in keys(pool.live) if occursin("_gfcheck_2_", n)])   # read both paths
-    cb_pool = table_cut_bank(append_pool_cuts!(CutTable(S * F * K, R + L, 1), pool, MP, settings))
-    cb_ref = CutBank(S * F * K, R + L)
+    cb_pool = table_cut_bank(append_pool_cuts!(CutTable(Ω, R + L, 1), pool, MP, settings))
+    cb_ref = CutBank(Ω, R + L)
     foreach(fs -> add_final_solve!(cb_ref, fs), solves)
-    @assert n_cuts(cb_pool) == n_cuts(cb_ref) == 4 * S * F * K "pool gave $(n_cuts(cb_pool)) cuts, expected $(4 * S * F * K)"
+    @assert n_cuts(cb_pool) == n_cuts(cb_ref) == 4 * Ω "pool gave $(n_cuts(cb_pool)) cuts, expected $(4 * Ω)"
     Y = hcat([fs.x for fs in solves]..., [0.3 .* vcat(ub, 200) .* rand(rng, R + L) for _ in 1:5]...)
     @assert isapprox(cut_values(cb_pool, Y), cut_values(cb_ref, Y); rtol = 1e-8) "pool cuts differ from the (θ, β, x) cuts"
 
@@ -67,7 +67,7 @@ function test_gridfill_real_model(test_index = "gridfill_real")
     for col in ("EV_OpCost", "CVaR_OpCost", "Parents", "Weights", "GF_Batch", "GF_Layer", "GF_Attempt", "GF_Mid_EV", "GF_LB_CVaR", "GF_Pred_v", "GF_Novelty")
         @assert col in names(df) "Summary is missing $col"
     end
-    settings["Per-scenario Summary columns"] && @assert count(startswith("OperatingCost_D_"), names(df)) == S * F * K "per-scenario op cost columns missing"
+    settings["Per-scenario Summary columns"] && @assert count(startswith("OperatingCost_D_"), names(df)) == Ω "per-scenario op cost columns missing"
     @assert isapprox(df.EV_OpCost, [solve_ev(fs) for fs in solved]; rtol = 1e-9) "Summary labels must be the solved values"
     @info("[$(test_index)] PASSED: pool cuts match, GridFill rows bracketed and written to $(folder).")
     return true

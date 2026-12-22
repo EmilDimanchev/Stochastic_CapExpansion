@@ -15,7 +15,7 @@ include("single_scenario_helpers.jl")
 # Total cost ($) of plan x in every scenario, in the order of scenario_table
 function _ss_costs(x, SPs, inputs, settings)
     R = length(inputs["Resources"])
-    θ = vec(scenario_objectives(run_all_subproblems(SPs, inputs, settings, x[1:R], x[R+1:end]), scenario_dims(SPs)...))
+    θ = scenario_objectives(run_all_subproblems(SPs, inputs, settings, x[1:R], x[R+1:end]))
     return first(investment_cost(x, inputs)) .+ θ
 end
 
@@ -32,8 +32,8 @@ end
         plans = [fill(mw, length(capacity_variable_names(inputs))) for mw in (5_000.0, 15_000.0)]
         costs = [_ss_costs(x, SPs, inputs, settings) for x in plans]
         for (ω, scenario) in enumerate(table)
-            one = single_scenario_inputs(inputs, scenario.s, scenario.f, scenario.k)
-            @test [one["Number of $name scenarios"] for name in ("demand", "gas price", "weather")] == [1, 1, 1]
+            one = select_scenarios(inputs, [scenario.index])
+            @test one["Scenarios"].label == [scenario.label] && size(one["Demand"], 3) == 1
             @test scenario_probabilities(one) == [1.0]
             one_SPs = build_all_subproblems(one, settings)
             for (x, cost) in zip(plans, costs)
@@ -63,7 +63,7 @@ end
             for w in (0.0, 0.5, 1.0)
                 set_objective_bendersMP!(MP, "System_Weighted_CVaR", inputs, settings; obj_weight = w)
                 out = benders_algorithm(inputs, settings, MP, SPs, "anchor_$w"; cut_pool = pool)
-                θ = vec(scenario_objectives(out["SPs"], scenario_dims(SPs)...))
+                θ = scenario_objectives(out["SPs"])
                 @test all(results.Best_plan_USD .<= (out["MP"]["Inv_cost"] .+ θ) .* (1 + solver_tol))
                 # Knowing the scenario in advance can't cost more on average than one plan for all of them
                 w == 1.0 && @test sum(results.Probability .* results.LB_USD) <= (out["MP"]["Inv_cost"] + out["Expected Value"]) * (1 + solver_tol)
