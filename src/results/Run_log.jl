@@ -222,11 +222,10 @@ end
 
 # First RUN| line: what every run shares (the drivers add a second line with their own settings)
 function run_header(settings::AbstractDict, inputs::AbstractDict)
-    S, F, K = inputs["Number of demand scenarios"], inputs["Number of gas price scenarios"], inputs["Number of weather scenarios"]
     B = get(settings, "Subproblems per scenario", 1)
     workers = settings["Parallel flag"] && nprocs() > 1 ? "$(nworkers()) workers" : "serial"
     return "RUN| started $(Dates.format(now(), "yyyy-mm-dd HH:MM:SS")) | log style $(run_log_style(settings)) | $workers | " *
-           "$(S * F * K) scenarios ($S demand × $F gas × $K weather) × $B block$(B == 1 ? "" : "s") | " *
+           "$(describe_scenarios(inputs["Scenarios"])) × $B block$(B == 1 ? "" : "s") | " *
            "tol $(fmt_pct(settings["Convergence tolerance"])), max $(max_benders_iterations(settings)) it | solver $(settings["Solver"]) | costs in \$B/yr"
 end
 

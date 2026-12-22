@@ -36,7 +36,7 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
     R = length(inputs["Resources"])
     hours = inputs["Set of first periods"][1]:inputs["Set of last periods"][2]
     solve(inp, x, x_line) = begin
-        SP = build_subproblem(inp, settings, [1, 1, 1]; hours = hours)
+        SP = build_subproblem(inp, settings, 1; hours = hours)
         set_subproblem_capacity!(SP, x, x_line)
         return SP, run_subproblem(SP, inp, settings; minimal_payload = false)
     end
@@ -93,7 +93,7 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
             t[!, "Energy_limit_CF_z1"] = [name == "Gas" ? 0.3 : missing for name in t.Technology]
         end)
         # Only zone 2's gas costs and emits more, by its extra fuel
-        price = inp["Scenario selection"]["Gas"]["Values"]
+        price = inp["Scenarios"].gas_price[2, :]
         @test inp["Variable costs"][gas(inp, 1), :] == inputs["Variable costs"][gas(inputs, 1), :]
         @test inp["Variable costs"][gas(inp, 2), :] ≈ inputs["Variable costs"][gas(inputs, 2), :] .+ rate .* price
         others = setdiff(1:inputs["Number of generation resources"], gas(inp, 2))

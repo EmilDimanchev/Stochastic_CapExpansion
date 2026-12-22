@@ -23,9 +23,9 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
         g[3] = 0.0                                                    # a zero slope
         x̂, x̂_line = 500 .* rand(rng, R), 100 .* rand(rng, L)
         added = add_optimality_cuts!(MP, θ, g, g_line, x̂, x̂_line, coeff, inputs, settings, 7, "direct")
-        reference = @constraint(MP, [s in 1:dims[1], f in 1:dims[2], k in 1:dims[3], b in 1:dims[4]],
-            coeff[s,f,k,b]*MP[:alpha][s,f,k,b] >= θ[s,f,k,b]/scale + sum(g[r,s,f,k,b]/scale*(MP[:x][r] - x̂[r]) for r in 1:R)
-                                                  + sum(g_line[l,s,f,k,b]/scale*(MP[:x_line][l] - x̂_line[l]) for l in 1:L), base_name = "optimality_cut_direct_7_")
+        reference = @constraint(MP, [ω in 1:dims[1], b in 1:dims[2]],
+            coeff[ω,b]*MP[:alpha][ω,b] >= θ[ω,b]/scale + sum(g[r,ω,b]/scale*(MP[:x][r] - x̂[r]) for r in 1:R)
+                                                  + sum(g_line[l,ω,b]/scale*(MP[:x_line][l] - x̂_line[l]) for l in 1:L), base_name = "optimality_cut_direct_7_")
         @test Set(keys(added)) == Set(name.(reference))               # same names, so logs and exports read the same
         variables = all_variables(MP)
         for con in reference

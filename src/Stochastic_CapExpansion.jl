@@ -12,6 +12,7 @@ module Stochastic_CapExpansion
         "inputs/Load_inputs.jl",
         "inputs/cost_construction.jl",
         "inputs/scenario_selection.jl",
+        "inputs/scenario_table.jl",            # ScenarioSet
         "model/Stochastic_expansion.jl",
         "model/gurobi_session.jl",
         "model/benders/worker_functions.jl",   # SubproblemSet

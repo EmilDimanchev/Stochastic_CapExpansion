@@ -9,15 +9,14 @@ holds everything GridFill needs about that portfolio:
 
   x  - capacity vector [resource capacities; line capacities], MW, length d. This is the
        order of the master's [x; x_line] variables and of the Summary capacity columns.
-  θ  - per-scenario operating cost at x, $, length S. Scenarios are flattened (s,f,k)
-       column-major, i.e. the same order compute_cvar uses.
+  θ  - per-scenario operating cost at x, $, length S, in the scenario table's order.
   β  - per-scenario capacity gradient ∂θ_s/∂x, $/MW, size d × S. These are the Benders
        cut coefficients: the duals of the subproblems' fixed capacity variables
        (write_subproblem_results: "capacity dual" and "line dual"). They are usually <= 0.
        An empty d × 0 matrix means "no gradients available".
-  p  - scenario probabilities (P_s[s]*P_f[f]*P_k[k]), length S.
+  p  - scenario probabilities (scenario_probabilities), length S.
   θb, βb - the same per subproblem (scenario × time block, see subproblem_blocks): length S·B
-       and d × S·B, flattened column-major over (s,f,k,b), so entry ω + (b−1)·S is block b of
+       and d × S·B, flattened column-major over (ω,b), so entry ω + (b−1)·S is block b of
        scenario ω. θ and β are their sums over blocks. The cuts GridFill and the cut export use
        are these per-block tangents; with one block per scenario θb = θ and βb = β.
        Once a solve's cuts are in the run's cut store (CutTable, gridfill_bounds.jl), its βb is
@@ -70,14 +69,6 @@ has_gradients(fs::FinalSolve) = size(fs.βb, 2) == length(fs.θb) && !isempty(fs
 solve_ev(fs::FinalSolve) = dot(fs.p, fs.θ) / sum(fs.p)
 solve_cvar(fs::FinalSolve, α::Real) = dot(cvar_tail_weights(fs.θ, fs.p, α), fs.θ) / α
 
-# Flattened scenario probabilities, same (s,f,k) order as the flattened θ
-function scenario_probabilities(inputs::Dict)
-    P_s = inputs["Demand scenario probabilities"]
-    P_f = inputs["Gas price scenario probabilities"]
-    P_k = inputs["Weather scenario probabilities"]
-    return vec([P_s[s]*P_f[f]*P_k[k] for s in eachindex(P_s), f in eachindex(P_f), k in eachindex(P_k)])
-end
-
 # Names of the d capacity variables, matching the Summary capacity columns
 capacity_variable_names(inputs::Dict) = vcat(inputs["Resources"], ["Line " * string(l) for l in 1:inputs["Number of lines"]])
 
@@ -94,7 +85,7 @@ end
 
 # Build a FinalSolve from the output array of run_all_subproblems at capacity x
 function final_solve_from_sp_outputs(name::String, x::Vector{Float64}, sp_outputs, p::Vector{Float64}, inv_cost::Float64)
-    outs = vec(sp_outputs)   # (s,f,k) column-major, same as p
+    outs = sp_outputs   # one per scenario, same order as p
     θ = [o["SP objective"] for o in outs]
     β = reduce(hcat, [vcat(o["capacity dual"], o["line dual"]) for o in outs])
     ok = all(o["coeff"] == 1 for o in outs)

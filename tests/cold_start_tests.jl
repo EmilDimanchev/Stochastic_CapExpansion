@@ -23,7 +23,7 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
     inputs = load_input_data(folder, settings)
     n_x, n_line = length(inputs["Resources"]), inputs["Number of lines"]
     with_rounds(n) = merge(settings, Dict("Cold subproblem rounds" => n))
-    build(s) = build_subproblem(inputs, s, [1, 1, 1])
+    build(s) = build_subproblem(inputs, s, 1)
     simplex(SP) = MOI.get(SP, MOI.SimplexIterations())
     function solve!(SP, s, scale)
         set_subproblem_capacity!(SP, scale .* fill(10_000.0, n_x), scale .* fill(2_000.0, n_line))

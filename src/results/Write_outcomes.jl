@@ -83,9 +83,9 @@ function outcome_writer(inputs::Dict, settings::Dict, folder::AbstractString, na
     return writer
 end
 
-# sp_outputs: the plan's full-payload results, S × F × K. x: capacities in MW, resources then lines.
+# sp_outputs: the plan's full-payload results, one per scenario. x: capacities in MW, resources then lines.
 function record_outcomes!(writer::OutcomeWriter, id::AbstractString, x::AbstractVector, sp_outputs)
-    outs = vec(sp_outputs)                       # (s,f,k) column-major, as scenario_probabilities
+    outs = sp_outputs
     p = scenario_probabilities(writer.inputs)
     zonal = [o["Outcomes by zone"] for o in outs]
     by_zone = Array{Float32,3}(undef, size(zonal[1], 1), length(outs), length(OUTCOME_METRICS))
@@ -188,20 +188,19 @@ end
 # Everything that is the same for every plan
 function write_outcome_metadata(file, writer::OutcomeWriter)
     inputs = writer.inputs
-    P_s, P_f, P_k = inputs["Demand scenario probabilities"], inputs["Gas price scenario probabilities"], inputs["Weather scenario probabilities"]
-    levels = vec([(s, f, k) for s in eachindex(P_s), f in eachindex(P_f), k in eachindex(P_k)])   # same order as scenario_probabilities
+    scenarios = inputs["Scenarios"]
     selection = inputs["Scenario selection"]
     weights = inputs["Period weights"]           # T × K
 
-    file["scenarios/label"] = ["D_$(s)_F_$(f)_W_$(k)" for (s, f, k) in levels]
-    file["scenarios/probability"] = scenario_probabilities(inputs)
+    file["scenarios/label"] = scenarios.label
+    file["scenarios/probability"] = scenarios.p
     for (i, name) in enumerate(("Demand", "Gas", "Weather"))
-        level = [l[i] for l in levels]
+        level = getindex.(scenarios.levels, i)
         file["scenarios/$(lowercase(name))_level"] = level
         file["scenarios/$(lowercase(name))_value"] = Float64.(selection[name]["Values"][level])
     end
-    file["scenarios/hours"] = [sum(weights[:, k]) for (_, _, k) in levels]
-    file["scenarios/demand_mwh"] = reduce(hcat, [vec(sum(weights[:, k] .* (inputs["Demand"][:, :, k] .+ inputs["Demand adders"][s, :]'); dims = 1)) for (s, _, k) in levels])
+    file["scenarios/hours"] = [sum(weights[:, k]) for k in scenarios.weather]
+    file["scenarios/demand_mwh"] = reduce(hcat, [vec(sum(weights[:, scenarios.weather[ω]] .* scenario_demand(inputs, ω); dims = 1)) for ω in eachindex(scenarios)])
 
     vars = capacity_variable_metadata(inputs)
     file["vars/name"], file["vars/resource"], file["vars/zone"], file["vars/units"] = vars.name, vars.resource, vars.zone, vars.units

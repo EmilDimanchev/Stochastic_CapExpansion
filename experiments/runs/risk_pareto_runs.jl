@@ -286,9 +286,6 @@ function simple_comp(test_index)
     settings = load_settings(inputs_folder)
     inputs = load_input_data(inputs_folder, settings)
     
-    inputs["Output Demand scenario probabilities"] = inputs["Demand scenario probabilities"] #Establish base weights ahead of time
-    inputs["Output Gas price scenario probabilities"] = inputs["Gas price scenario probabilities"]
-    inputs["Output Weather scenario probabilities"] = inputs["Weather scenario probabilities"]
 
     configure_parallel_workers!(settings)
 
@@ -307,9 +304,7 @@ function simple_comp(test_index)
     settings["Scenarios"]["Gas"]["Count"] = 1
     settings["Scenarios"]["Weather"]["Count"] = 1
     new_inputs = load_input_data(inputs_folder, settings)
-    new_inputs["Full Demand scenario probabilities"] = inputs["Demand scenario probabilities"]
-    new_inputs["Full Gas price scenario probabilities"] = inputs["Gas price scenario probabilities"]
-    new_inputs["Full Weather scenario probabilities"] = inputs["Weather scenario probabilities"]
+    new_inputs["Evaluation scenarios"] = inputs["Scenarios"]
 
     i = 0
     results_path = joinpath(results_folder, "Results_Base_MGA", "Scenario_"*string(i))
