@@ -1,4 +1,4 @@
-export run_jobs_on_masters!, start_masters, stop_masters!, with_masters, update_masters!, share_pool!
+export run_jobs_on_masters!, start_masters, stop_masters!, with_masters
 
 #============================
 
@@ -23,10 +23,8 @@ those that bound also go to the other masters, at the start of their next job (c
 Flow, with the process each function runs on:
   start_masters            main     start the processes; on each, start_parallel_master!
   start_parallel_master!   master   build the master problem, its cut pool and the caller's context
-  run_jobs_on_masters!     main     hand out one batch of jobs, collect their cuts (repeatable: the anchors, then the MGA directions)
+  run_jobs_on_masters!     main     hand out one batch of jobs, collect their cuts (repeatable)
   run_parallel_job!        master   take in the others' cuts, run one job, return its new cuts
-  update_masters!          main     change every master's context (e.g. add the MGA budget once the anchors are known)
-  share_pool!              main     send each master the main pool's cuts it doesn't have
   stop_masters!            main     stop the processes
 A master keeps its master problem, pool and context from one batch to the next, and cuts another master
 found late in a batch reach it at its first job of the next.
@@ -86,13 +84,12 @@ end
 #---- On the main process -------------------------------------------------------------------
 
 # The master processes, as the main process keeps them from start_masters to stop_masters!. Several
-# batches of jobs (run_jobs_on_masters!) can run on them in turn, the anchors and then the MGA directions; each master
+# batches of jobs (run_jobs_on_masters!) can run on them in turn; each master
 # keeps its master problem, cut pool and context in between.
 mutable struct MasterSet
     pids::Vector{Int}
     token::RemoteChannel{Channel{Bool}}
     incoming::Vector{Vector{CutPacket}}     # other masters' cuts waiting for each master's next job, kept between batches
-    known::Vector{Set{String}}              # cuts each master has or will get with its next job (share_pool!)
     failed::Bool                            # a job failed and the turn was closed: no more batches
 end
 
@@ -126,13 +123,12 @@ function start_masters(n::Int, cut_pool::CutPool, MP::Model, SPs::SubproblemSet,
     master_process_settings = merge_settings_profile(settings, Dict(MASTER_SETTINGS => Dict("Threads" => threads)))
     token = RemoteChannel(() -> Channel{Bool}(1), minimum(keys(SPs.owners)))   # on a worker, see the top of this file
     put!(token, true)
-    masters = MasterSet(Int[], token, [CutPacket[] for _ in 1:n], [Set{String}() for _ in 1:n], false)
+    masters = MasterSet(Int[], token, [CutPacket[] for _ in 1:n], false)
     try
         t_start = @elapsed begin
             append!(masters.pids, addprocs(n))
             load_model_code!(masters.pids; files = files)
             snapshot = snapshot_pool(cut_pool, MP)
-            foreach(known -> union!(known, snapshot.cuts.names), masters.known)
             @sync for (m, pid) in enumerate(masters.pids)
                 @async remotecall_wait(start_parallel_master!, pid, m, ForwardingLogger("M$m"), inputs, master_process_settings,
                                        shared_subproblems(SPs, SubproblemTurn(token)), snapshot, make_context, context_args)
@@ -153,36 +149,6 @@ function stop_masters!(masters::MasterSet)
     log_detail("Stopped masters (processes $(join(masters.pids, ", ")))")
     empty!(masters.pids)
     foreach(empty!, masters.incoming)
-    foreach(empty!, masters.known)
-    return nothing
-end
-
-# f(context, args...) on every master, on what its make_context returned: for what is known only after
-# the masters started (the MGA budget, once the anchors are solved)
-function update_masters!(f, masters::MasterSet, args...)
-    @sync for pid in masters.pids
-        @async remotecall_wait(_update_master!, pid, f, args)
-    end
-    return nothing
-end
-_update_master!(f, args) = (f(PARALLEL_MASTER[].context, args...); nothing)
-
-# Gives every master the cuts of `cut_pool` (the main process's pool on MP) it doesn't have, at the start
-# of its next job. Between jobs a master gets only the cuts that bound for another master; this brings it
-# the rest, as a fresh start from the main pool would (e.g. between the anchors and the MGA directions,
-# whose objectives differ most). The stamps keep their order on the main pool's clock (absorb_cuts!).
-function share_pool!(masters::MasterSet, cut_pool::CutPool, MP::Model)
-    names = pool_cut_names(cut_pool)
-    for m in eachindex(masters.pids)
-        lacking = filter(!in(masters.known[m]), names)
-        isempty(lacking) && continue
-        packet = pack_cuts(cut_pool, MP, lacking)
-        wanted = Set(lacking)
-        push!(masters.incoming[m], CutPacket(packet.slopes, packet.alpha_of, packet.alpha_coeff, packet.b, packet.names, packet.stats,
-                                             filter(b -> b[1] in wanted, packet.bound), packet.clock_start, packet.clock_end))
-        union!(masters.known[m], lacking)
-        log_detail("Master $m gets $(length(lacking)) cuts of the main pool at its next job")
-    end
     return nothing
 end
 
@@ -227,17 +193,13 @@ function run_jobs_on_masters!(run_job, jobs::AbstractVector{<:Tuple}, queues::Ve
             while (i = next_job!(queues, m)) !== nothing
                 packets, incoming[m] = incoming[m], CutPacket[]
                 packet, bound = remotecall_fetch(run_parallel_job!, pid, run_job, jobs[i], packets)
-                union!(masters.known[m], packet.names)
                 lock(pool_lock) do
                     trim_cuts!(MP, cut_pool)
                     absorb_cuts!(cut_pool, MP, packet)
                     on_finished(i)
                 end
                 shared = select_cuts(packet, Set(bound))
-                for other in setdiff(eachindex(pids), m)
-                    push!(incoming[other], shared)
-                    union!(masters.known[other], shared.names)
-                end
+                foreach(other -> push!(incoming[other], shared), setdiff(eachindex(pids), m))
             end
         catch e
             # Stop the others too: no new jobs, and no waiting for a turn that may never come. Their
