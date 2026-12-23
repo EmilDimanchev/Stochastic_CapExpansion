@@ -95,3 +95,74 @@ end
 
 # Unit tests of the coverage measure (toy model and a short 2-zone run)
 test_coverage_units(test_index = "coverage_units") = include(joinpath(@__DIR__, "..", "..", "tests", "coverage_tests.jl"))
+test_coverage_gap_units(test_index = "coverage_gap_units") = include(joinpath(@__DIR__, "..", "..", "tests", "coverage_gap_tests.jl"))
+
+#---- Missing plans or loose cuts? (experiments/mga/coverage_gap.jl) ------------------------------
+
+"""
+    coverage_gap_test(test_index, inputs_folder, reference_folder; reference_name, n_directions, solve_tolerance, profile, settings_overrides, anchor_weights)
+
+Solves `n_directions` random directions of a finished run's coverage measure and splits their gaps into missing plans
+and loose cuts. `reference_folder`: that run's Summary folder, with Summary_<reference_name>.csv and
+Coverage_directions.csv. The inputs and settings (`profile`, `settings_overrides`) must be the reference's: its
+convergence tolerance is also ε, the budget allowance of the set it measured. `solve_tolerance`: converge this test's
+own solves to this instead (nothing: the reference's). Tighter narrows the bounds on the true reach and leaves
+the set alone. Each direction is one MGA solve at the loosest budget. Writes Gap_directions.csv and Gap_split.csv to this
+test's Summary folder and returns (split, summary).
+
+  coverage_gap_test_della("covgap_16z", "outputs/Test_cov_della_16z_20339909/Summary"; reference_name = "GridFill", solve_tolerance = 2e-4)
+"""
+function coverage_gap_test(test_index, inputs_folder::AbstractString, reference_folder::AbstractString; reference_name::AbstractString,
+        n_directions::Integer = 10, solve_tolerance::Union{Real, Nothing} = nothing, profile = nothing, settings_overrides::AbstractDict = Dict(), anchor_weights = ANCHOR_RISK_WEIGHTS)
+    results_folder = joinpath("outputs", "Test_"*string(test_index))
+    summary_folder = mkpath(joinpath(results_folder, "Summary"))
+    settings = apply_settings_overrides(load_settings(inputs_folder; profile = profile), settings_overrides)
+    inputs = load_input_data(inputs_folder, settings)
+
+    # The reference is read before anything is built, so a wrong path or an unfinished run stops here
+    reference = read_summary_plans(joinpath(reference_folder, "Summary_$reference_name.csv"), capacity_variable_names(inputs), settings["Scaling factor cost"])
+    directions = CSV.read(joinpath(reference_folder, "Coverage_directions.csv"), DataFrame)
+    extreme_values = summary_extreme_values(reference)
+    rows = gap_test_rows(directions, n_directions, Xoshiro(something(settings["Seed"], 0)))
+    CSV.write(joinpath(summary_folder, GAP_DIRECTIONS_FILE), directions[rows, :])
+    budget_settings = gap_budget_settings(settings)
+    offset = gap_budget_offset(extreme_values, budget_settings, coverage_budget_tolerance(settings["Coverage settings"], settings))
+
+    configure_parallel_workers!(settings)
+    SPs = build_all_subproblems(inputs, settings)
+    # An MGA solve stops at the larger of the two tolerances (budgets_met), so both change; the anchors use the first
+    solve_settings = solve_tolerance === nothing ? settings :
+        merge(settings, Dict("Convergence tolerance" => solve_tolerance, "Budget convergence tolerance" => solve_tolerance))
+    run_stochastic_exploration_risk_pareto(SPs, inputs, solve_settings, joinpath(results_folder, "CoverageGap"), summary_folder;
+        budget_settings = merge(budget_settings, Dict("Budget offset" => offset)),
+        run_settings = Dict("Summary name" => "covgap", "MGA vectors" => n_directions, "Vector set" => guided_vectors(directions, rows)),
+        sampling_settings = Dict("Method" => "None", "Board calibration" => Dict("Blends" => 0)),
+        cut_export_settings = Dict("Export cuts" => false),
+        coverage_settings = Dict("Coverage measure" => false, "Guided directions" => false),
+        anchor_weights = anchor_weights, budget_extremes = extreme_values)
+    return split_gap_from_files(inputs, settings, summary_folder, reference_folder; reference_name = reference_name)
+end
+
+# One solve per direction, at the loosest budget. "Budget offset" is the reference's, before ε is added
+gap_budget_settings(settings::AbstractDict) = merge(Dict{String,Any}(settings["Budget settings"]), Dict("Budget type" => "Transformed", "Tighten budget" => false))
+
+# `settings`: the reference's, for ε. The split from the two runs' files alone: coverage_gap_test's last step, also for a test that stopped early
+function split_gap_from_files(inputs::Dict, settings::AbstractDict, summary_folder::AbstractString, reference_folder::AbstractString; reference_name::AbstractString)
+    names, scale = capacity_variable_names(inputs), settings["Scaling factor cost"]
+    reference = read_summary_plans(joinpath(reference_folder, "Summary_$reference_name.csv"), names, scale)
+    test = read_summary_plans(joinpath(summary_folder, "Summary_covgap.csv"), names, scale)
+    budgets = relax_budgets(mga_budget_spec(summary_extreme_values(reference), gap_budget_settings(settings)),
+                            coverage_budget_tolerance(settings["Coverage settings"], settings))
+    split = split_coverage_gaps(CSV.read(joinpath(summary_folder, GAP_DIRECTIONS_FILE), DataFrame), test, reference,
+                                budgets["Transformed"], budgets["Transformed"]["budget"], names)
+    CSV.write(joinpath(summary_folder, GAP_SPLIT_FILE), split)
+    summary = summarize_gap_split(split, CSV.read(joinpath(reference_folder, "Coverage_directions.csv"), DataFrame))
+    log_gap_split(split, summary)
+    return (split = split, summary = summary)
+end
+
+coverage_gap_test_laptop(test_index, reference_folder; kwargs...) =
+    coverage_gap_test(test_index, joinpath("inputs", "Inputs_2z_7tech"), reference_folder; kwargs...)
+
+coverage_gap_test_della(test_index, reference_folder; inputs_folder = joinpath("inputs", "Inputs_16z_GenX"), kwargs...) =
+    coverage_gap_test(test_index, inputs_folder, reference_folder; profile = "della", kwargs...)

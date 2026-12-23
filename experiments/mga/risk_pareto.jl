@@ -562,13 +562,15 @@ end
 # Each *_settings keyword overrides keys of the matching settings.yaml block (see run_settings.jl).
 # anchor_weights: the anchors' risk weights, in solve order (ANCHOR_RISK_WEIGHTS; a shorter list for quick
 # tests). They must include 0.0 and 1.0, which scale the budget.
+# budget_extremes: another run's extreme_values (run_anchors!) to scale the MGA budget by, instead of this run's
+# anchors, so both runs explore the same near-optimal set (coverage_gap.jl). The anchors are solved either way.
 function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict, settings::Dict,
         results_folder::String, summary_folder::String;
         budget_settings::AbstractDict = Dict(), cap_settings::AbstractDict = Dict(),
         mapping_settings::AbstractDict = Dict(), run_settings::AbstractDict = Dict(),
         sampling_settings::AbstractDict = Dict(), cut_settings::AbstractDict = Dict(),
         cut_export_settings::AbstractDict = Dict(), outcome_export_settings::AbstractDict = Dict(),
-        coverage_settings::AbstractDict = Dict(), anchor_weights = ANCHOR_RISK_WEIGHTS)
+        coverage_settings::AbstractDict = Dict(), anchor_weights = ANCHOR_RISK_WEIGHTS, budget_extremes::Union{AbstractDict, Nothing} = nothing)
 
     write_scenario_selection(inputs, summary_folder)
     built_with_time_series = writes_scenario_time_series(settings)   # what the subproblems were built to return
@@ -635,6 +637,10 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
     # On this process even with several masters: split over two, the anchors started without each other's cuts
     # and took 355 iterations instead of 181 (16 zones, jobs 20337509 and 20047961).
     extreme_values, anchor_plans = run_anchors!(run, anchor_weights)
+    if budget_extremes !== nothing
+        @info("MGA budget scaled by another run's anchors, not this run's")
+        extreme_values = budget_extremes
+    end
 
     export_cuts && !run_settings["Capacity exploration"] && @warn("Export cuts is on but Capacity exploration is off, so no cut archive will be written.")
     if !run_settings["Capacity exploration"]

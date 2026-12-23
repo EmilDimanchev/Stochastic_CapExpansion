@@ -22,6 +22,7 @@ include("mga/budget_schedules.jl")        # budget floor/tightening schedule, wi
 include("mga/run_settings.jl")            # default_*_settings + resolve_settings
 include("mga/risk_pareto.jl")             # run_stochastic_exploration_risk_pareto, run_base_mga
 include("mga/parallel_mga.jl")            # MGA directions on parallel masters ("MGA masters" > 1)
+include("mga/coverage_gap.jl")            # how much of a coverage gap is missing plans, how much loose cuts
 include("mga/design_evaluation.jl")       # evaluate_subproblems, read_design_csv, evaluate_design_csv, reevaluate_summary_plans
 include("mga/single_scenario.jl")         # solve_single_scenarios, analyze_missed_plans
 
@@ -31,7 +32,7 @@ include("runs/risk_pareto_runs.jl")       # risk_pareto_*, wing_caps_test_*, war
 include("runs/design_evaluation_runs.jl") # run_design_csv_evaluation_*, reevaluate_plans_*
 include("runs/sampling_runs.jl")          # test_gridfill_units, gridfill_test_*, weather_gridfill_test_della, test_cut_export_units, test_run_log_units, test_run_settings_units, test_cold_start_units, test_final_plan_units, test_capacity_bounds_units, test_cut_rows_units, cut_export_test_laptop
 include("runs/single_scenario_runs.jl")   # single_scenario_optima_*, missed_plans_16z, test_single_scenario_units
-include("runs/coverage_runs.jl")          # coverage_from_files, test_coverage_units
+include("runs/coverage_runs.jl")          # coverage_from_files, coverage_gap_test_*, split_gap_from_files, test_coverage_units, test_coverage_gap_units
 
 # Diagnostic checks
 include("checks/cut_checks.jl")           # test_cut_management, test_cut_pool, test_cut_trim_rules (hours), test_cut_cap_scaling
