@@ -24,6 +24,7 @@ include("mga/risk_pareto.jl")             # run_stochastic_exploration_risk_pare
 include("mga/parallel_mga.jl")            # MGA directions on parallel masters ("MGA masters" > 1)
 include("mga/design_evaluation.jl")       # evaluate_subproblems, read_design_csv, evaluate_design_csv, reevaluate_summary_plans
 include("mga/cut_quality.jl")              # measure_cut_quality: how strong cuts are when taken slightly off a plan
+include("mga/mga_shift.jl")                # compare_mga_shifts: rounds and plans of MGA solves with shifted cuts
 include("mga/single_scenario.jl")         # solve_single_scenarios, analyze_missed_plans
 
 # Experiment runners
@@ -33,6 +34,7 @@ include("runs/design_evaluation_runs.jl") # run_design_csv_evaluation_*, reevalu
 include("runs/sampling_runs.jl")          # test_gridfill_units, gridfill_test_*, weather_gridfill_test_della, test_cut_export_units, test_run_log_units, test_run_settings_units, test_cold_start_units, test_final_plan_units, test_capacity_bounds_units, test_cut_rows_units, cut_export_test_laptop
 include("runs/single_scenario_runs.jl")   # single_scenario_optima_*, missed_plans_16z, test_single_scenario_units
 include("runs/cut_quality_runs.jl")       # cut_quality_*, test_cut_shift_units
+include("runs/mga_shift_runs.jl")         # mga_shift_*, test_mga_shift_units
 
 # Diagnostic checks
 include("checks/cut_checks.jl")           # test_cut_management, test_cut_pool, test_cut_trim_rules (hours), test_cut_cap_scaling

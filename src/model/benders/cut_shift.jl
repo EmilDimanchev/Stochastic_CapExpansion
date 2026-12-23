@@ -1,4 +1,4 @@
-export cut_center, shift_toward
+export cut_center, shift_toward, cut_costs_off_plan
 
 #=====================================
 
@@ -8,6 +8,7 @@ Many capacities are zero in a master plan. A subproblem's cost has a kink there,
 solver may return one that greatly overstates what the first MW saves: a cut that is right at the plan but far too
 low elsewhere. At a point moved slightly toward a plan with some of everything, only slopes that also hold just
 above zero remain. A cut is valid wherever it's taken. This is the perturbation of Sherali & Lunday (2013).
+mga_benders takes its cuts there when given a `cut_shift` (0 by default: cuts at the plan itself).
 
 =====================================#
 
@@ -24,3 +25,14 @@ end
 
 # `plan` moved the fraction `shift` of the way toward `center`. 0 returns the plan itself.
 shift_toward(plan::AbstractVector{<:Real}, center::AbstractVector{<:Real}, shift::Real) = plan .+ shift .* (center .- plan)
+
+# Each scenario's operating cost (S × F × K, $) at the point `step` (capacities then lines, MW) away from where
+# `cut_terms` (block_cut_terms) were solved, according to those cuts: never more than the true cost, and never below
+# 0 per subproblem, as in the master. A subproblem that didn't solve has no cut, so it keeps its objective.
+function cut_costs_off_plan(cut_terms, step::AbstractVector{<:Real})
+    S, F, K, B = size(cut_terms.objective)
+    slopes = vcat(reshape(cut_terms.capacity_dual, :, S*F*K*B), reshape(cut_terms.line_dual, :, S*F*K*B))
+    moved = reshape(slopes'*step, S, F, K, B)
+    costs = ifelse.(cut_terms.coeff .!= 0, max.(cut_terms.objective .+ moved, 0.0), cut_terms.objective)
+    return dropdims(sum(costs; dims = 4); dims = 4)
+end

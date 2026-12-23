@@ -564,7 +564,8 @@ function cvar_tail_weights(θ::AbstractVector, p::AbstractVector, ψ::Real)
 end
 
 """
-    mga_benders(inputs, settings, MP, SPs, budgets, case_name; Eval_SPs, mapping, cut_pool, solve_type, mga_vector)
+    mga_benders(inputs, settings, MP, SPs, budgets, case_name; Eval_SPs, mapping, cut_pool, solve_type, mga_vector,
+                cut_shift, cut_center)
 
 Solves an MGA problem by Benders decomposition: MP's objective is a capacity direction
 (set_objective_bendersMP!(MP, "Capacity", ...)) and `budgets` holds the budget constraints on cost
@@ -583,10 +584,20 @@ nothing about this one. "System_Weighted_CVaR" budgets use settings["Risk aversi
 `Eval_SPs`, `mapping`, minimal_payload, `cut_pool` and `mga_vector` work as in benders_algorithm
 (here mapping is never switched off and regularization is not used). `solve_type` is "Budget", "EV
 cap" or "CVaR cap", the keys of Cut settings' "Prune window". Returns the results Dict.
+
+With `cut_shift` > 0 the subproblems are solved at the plan moved that fraction of the way toward `cut_center`
+(capacities then lines; see cut_shift.jl), and the plan's own cost is estimated from those cuts. An estimate is never
+above the true cost, so once it meets the budgets the plan itself is solved (evaluate_final_plan!), and only that
+decides. If it fails, its cuts are added instead of the shifted ones and the solve goes on. Such a round counts in
+"Time SP hist" and in results["Failed plan checks"].
 """
 function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict, case_name::String;
         Eval_SPs = nothing, mapping = false, cut_pool = CutPool(settings), solve_type::String = "Budget",
-        mga_vector::Int = 0)
+        mga_vector::Int = 0, cut_shift::Real = 0.0, cut_center::Union{AbstractVector{<:Real}, Nothing} = nothing)
+    shifted = cut_shift > 0
+    shifted && cut_center === nothing && error("mga_benders: cut_shift needs a cut_center to move plans toward.")
+    shifted && mapping && error("mga_benders: mapping records each plan's own costs, so it can't run with a cut_shift.")
+    failed_checks = 0
     J_max = max_benders_iterations(settings)
     solve_start = time()
 
@@ -670,6 +681,28 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
 
     algorithm_start_time = time()
 
+    # This plan's cost under each budget type
+    function set_budget_costs!()
+        for (i, budget_type) in enumerate(budget_types)
+            if budget_type == "System_Expected"
+                UBs[i] = expected_value + output_mp["Inv_cost"]/scale
+            elseif budget_type == "System_Weighted_CVaR"
+                UBs[i] = risk_weighted_cost(output_mp["Inv_cost"]/scale, expected_value, cvar_estimate, risk_aversion_weight)
+            elseif budget_type == "CVaR"
+                UBs[i] = cvar_estimate
+            elseif budget_type == "System_CVaR"
+                UBs[i] = cvar_estimate + output_mp["Inv_cost"]/scale
+            elseif budget_type == "Expected"
+                UBs[i] = expected_value
+            elseif budget_type == "Transformed"
+                UBs[i] = budgets["Transformed"]["transform_cvar"]*cvar_estimate + budgets["Transformed"]["transform_sys"]*(expected_value + output_mp["Inv_cost"]/scale)
+                log_detail("Transformed UB: $(UBs[i]), CVaR: $(cvar_estimate), Expected: $(expected_value), Inv_cost: $(output_mp["Inv_cost"]/scale)")
+            else
+                error("Budget type $(budget_type) not recognized for UB calculation.")
+            end
+        end
+    end
+
     for j in 1:J_max
         log_detail("*** Iteration: $j")
 
@@ -683,7 +716,13 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
 
     
         time_sp = time()
-        outputs_sp = run_all_subproblems(SPs, inputs, settings, capacity_mix[j], line_expansion[j], minimal_payload=minimal_payload)
+        x_cut, line_cut = capacity_mix[j], line_expansion[j]       # where this round's cuts are taken
+        if shifted
+            plan = vcat(x_cut, line_cut)
+            moved = shift_toward(plan, cut_center, cut_shift)
+            x_cut, line_cut = moved[1:length(x_cut)], moved[length(x_cut)+1:end]
+        end
+        outputs_sp = run_all_subproblems(SPs, inputs, settings, x_cut, line_cut, minimal_payload=minimal_payload)
         time_wait = turn_wait(SPs)      # for the workers, when parallel MGA masters share them
         time_sp = time() - time_sp - something(time_wait, 0.0)
         push!(time_SP_hist, time_sp)
@@ -693,6 +732,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         
         # One cut per subproblem (scenario × time block); sp_obj_per_iter stays per scenario for the UB
         cut_terms = block_cut_terms(outputs_sp)
+        shifted && (sp_obj_per_iter = cut_costs_off_plan(cut_terms, plan .- moved))
         _log_iteration_memory!(settings, "mga-subproblem", j, MP, [
             "outputs_sp" => outputs_sp,
             "sp_obj_per_iter" => sp_obj_per_iter,
@@ -716,25 +756,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         end
 
 
-        # This plan's cost under each budget type
-        for (i, budget_type) in enumerate(budget_types)
-            if budget_type == "System_Expected"
-                UBs[i] = expected_value + output_mp["Inv_cost"]/scale
-            elseif budget_type == "System_Weighted_CVaR"
-                UBs[i] = risk_weighted_cost(output_mp["Inv_cost"]/scale, expected_value, cvar_estimate, risk_aversion_weight)
-            elseif budget_type == "CVaR"
-                UBs[i] = cvar_estimate
-            elseif budget_type == "System_CVaR"
-                UBs[i] = cvar_estimate + output_mp["Inv_cost"]/scale
-            elseif budget_type == "Expected"
-                UBs[i] = expected_value
-            elseif budget_type == "Transformed"
-                UBs[i] = budgets["Transformed"]["transform_cvar"]*cvar_estimate + budgets["Transformed"]["transform_sys"]*(expected_value + output_mp["Inv_cost"]/scale)
-                log_detail("Transformed UB: $(UBs[i]), CVaR: $(cvar_estimate), Expected: $(expected_value), Inv_cost: $(output_mp["Inv_cost"]/scale)")
-            else
-                error("Budget type $(budget_type) not recognized for UB calculation.")
-            end
-        end
+        set_budget_costs!()
         push!(UB_hist, copy(UBs))
 
         
@@ -750,10 +772,29 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
         @info(iter_line(case_name, j; gap = [t => gaps[i] for (i, t) in enumerate(budget_types)], UB = [t => UBs[i] for (i, t) in enumerate(budget_types)],
                         time_mp = time_mp, time_sp = time_sp, time_wait = time_wait, sep = sep_hist[end], live = length(cut_pool.live)))
         push!(gap_hist, deepcopy(gaps))
+
+        # Shifted cuts only estimate the plan's cost, so it's solved itself before it can be the answer
+        sp_checked, time_check = nothing, 0.0
+        if shifted && budgets_met(gaps, settings)
+            time_check = @elapsed sp_checked = evaluate_final_plan!(results, output_mp, SPs, Eval_SPs, inputs, settings)
+            θ_checked = scenario_objectives(sp_checked, S, F, K)
+            expected_value, cvar_estimate = expected_cost(θ_checked, P, P_f, P_k)/scale, compute_cvar(θ_checked, P, P_f, P_k, VaR_Percent)/scale
+            set_budget_costs!()
+            gaps .= (UBs .- LBs)./abs.(LBs)
+            UB_hist[end], gap_hist[end] = copy(UBs), copy(gaps)
+            if !budgets_met(gaps, settings)
+                log_detail("The shifted cuts put this plan within the budgets, but its own gap is $(maximum(gaps)*100)%. Adding its cuts.")
+                failed_checks += 1
+                push!(time_SP_hist, time_check)
+                empty!(results)
+                cut_terms, x_cut, line_cut = block_cut_terms(sp_checked), capacity_mix[j], line_expansion[j]
+            end
+        end
+
         if budgets_met(gaps, settings)
             log_detail("Convergence achieved with maximum percentage gap of $((maximum(gaps)) * 100)%")
             final_start = time()
-            sp_all_results = evaluate_final_plan!(results, output_mp, SPs, Eval_SPs, inputs, settings)
+            sp_all_results = sp_checked === nothing ? evaluate_final_plan!(results, output_mp, SPs, Eval_SPs, inputs, settings) : sp_checked
             θ_final = scenario_objectives(sp_all_results, S, F, K)
             ev_final, cvar_final = expected_cost(θ_final, P, P_f, P_k), compute_cvar(θ_final, P, P_f, P_k, VaR_Percent)
             if mapping 
@@ -781,7 +822,8 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             results["Live cuts at start"] = live_cuts_at_start
 
             log_detail("Gaps at convergence: $(gap_hist[end])")
-            results["Time final"] = time() - final_start
+            results["Time final"] = time() - final_start + time_check
+            results["Failed plan checks"] = failed_checks
             break
         else
             # Every iterate from the first one within the threshold on: write_mapping_results stops at a missing one
@@ -798,7 +840,7 @@ function mga_benders(inputs::Dict, settings::Dict, MP::Model, SPs, budgets::Dict
             end
 
             add_cuts!(cut_pool, add_optimality_cuts!(MP, cut_terms.objective, cut_terms.capacity_dual, cut_terms.line_dual,
-                                                     capacity_mix[j], line_expansion[j], cut_terms.coeff, inputs, settings, j, case_name))
+                                                     x_cut, line_cut, cut_terms.coeff, inputs, settings, j, case_name))
             log_detail("Running investment problem")
             time_mp = time()
             output_mp, sep = separate!(cut_pool, MP, settings, risk_aversion_weight)
