@@ -4,7 +4,7 @@ Workers: 64
 "Convergence tolerance": 0.001
 "Subproblems per scenario": 12 # one per representative week
 "Run settings":
-  "MGA vectors": 100 # the most to solve: guided runs stop earlier at "Coverage target". ~17 min each on two masters (job 20047961), so 100 take about 28 h
+  "MGA vectors": 50
 "Cap settings":
   "Cap levels": [1, 3]
 "Sampling settings":
@@ -15,9 +15,6 @@ Workers: 64
   "Cuts retained per subproblem": 333
 "Cut export settings":
   "Export cuts": true
-"Coverage settings":
-  "Coverage measure": true # final coverage measure after GridFill: Summary/Coverage_ranges.csv, Coverage_directions.csv, COVERAGE| lines
-  "Guided directions": true # MGA directions picked in rounds from the coverage gaps; held-out WC trend in Summary/Coverage_trend.csv
 Solver: "Gurobi"
 Log style: "della"
 "Master problem settings":
