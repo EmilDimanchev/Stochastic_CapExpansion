@@ -137,17 +137,17 @@ function add_final_solve!(cb::CutBank, fs)
 end
 
 # Every optimality cut in the pool, live or archived, unscaled and in pool order. The master row is
-#     c·alpha[s,f,k,b] + Σ a_r x_r + Σ a_l x_line_l >= b      (scaled by "Scaling factor cost")
+#     c·alpha[ω,b] + Σ a_r x_r + Σ a_l x_line_l >= b      (scaled by "Scaling factor cost")
 # with c = 1 for an optimal subproblem (c = 0 rows carry no information and are skipped).
-# alpha is the scaled op cost of block b of scenario (s,f,k), so θ_{s,b}(x) >= scale·(b − aᵀx)/c.
-# Returns the cuts as (group, a, g, name), group = s + (b−1)·S over (s,f,k,b) column-major (the
+# alpha is the scaled op cost of block b of scenario ω, so θ_{ω,b}(x) >= scale·(b − aᵀx)/c.
+# Returns the cuts as (group, a, g, name), group = ω + (b−1)·Ω, over (ω,b) column-major (the
 # FinalSolve θb order), and the number of optimality rows skipped. slopes = false leaves every g
 # empty, for when only the count of skipped rows is needed.
 function pool_optimality_cuts(pool, MP::Model, settings::Dict; slopes::Bool = true)
     scale = settings["Scaling factor cost"]
     alpha = MP[:alpha]
     xvars = capacity_variables(MP)
-    scen_of = Dict(alpha[I] => li for (li, I) in enumerate(CartesianIndices(size(alpha))))   # (s,f,k,b) column-major, same as θb
+    scen_of = Dict(alpha[I] => li for (li, I) in enumerate(CartesianIndices(size(alpha))))   # (ω,b) column-major, same as θb
     pos_of = Dict(v => i for (i, v) in enumerate(xvars))
     d = length(xvars)
     cuts = NamedTuple{(:group, :a, :g, :name), Tuple{Int, Float64, Vector{Float64}, String}}[]
@@ -208,7 +208,7 @@ table_cut_bank(table::CutTable) = CutBank(table.alpha, table.beta, table.n_block
 table_cut_bank(table::CutTable, masks) =
     CutBank([table.alpha[g][masks[g]] for g in eachindex(masks)], [table.beta[g][:, masks[g]] for g in eachindex(masks)], table.n_blocks)
 
-# Cut names are optimality_cut_<case>_<iteration>_[s,f,k,b]; see add_optimality_cuts!.
+# Cut names are optimality_cut_<case>_<iteration>_[ω,b]; see add_optimality_cuts!.
 function parse_cut_name(name::AbstractString)
     m = match(r"^optimality_cut_(.*)_(\d+)_\[", name)
     m === nothing && error("Unexpected cut name \"$name\"")

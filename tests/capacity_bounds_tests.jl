@@ -51,7 +51,7 @@ end
     inputs = load_input_data(folder, settings)
     R, L, scale = length(inputs["Resources"]), inputs["Number of lines"], settings["Scaling factor cost"]
     hours = inputs["Set of first periods"][1]:inputs["Set of last periods"][3]
-    build() = build_subproblem(inputs, settings, [1, 1, 1]; hours = hours)
+    build() = build_subproblem(inputs, settings, 1; hours = hours)
 
     rng = MersenneTwister(11)
     peak = maximum(sum(inputs["Demand"][:, :, 1]; dims = 2))

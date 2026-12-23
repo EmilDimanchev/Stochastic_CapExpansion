@@ -131,10 +131,8 @@ function build_cut_export_input(cut_pool, MP, bank::AbstractVector, picks::Abstr
                                 run_id::String, cut_store::Union{CutTable,Nothing} = nothing)
     pool_cuts, skipped = cut_store === nothing ? pool_optimality_cuts(cut_pool, MP, settings) : (nothing, pool_optimality_cuts(cut_pool, MP, settings; slopes = false)[2])
     meta = capacity_variable_metadata(inputs)
-    S, F, K = length(inputs["Demand scenario probabilities"]), length(inputs["Gas price scenario probabilities"]), length(inputs["Weather scenario probabilities"])
-    labels = vec(["D_$(s)_F_$(f)_W_$(k)" for s in 1:S, f in 1:F, k in 1:K])   # column-major, same as θ
     return build_cut_export_input(something(cut_store, pool_cuts), skipped, bank, picks; run_id = run_id, var_name = meta.name, var_resource = meta.resource,
-                                  var_zone = meta.zone, var_units = meta.units, scenario_label = labels,
+                                  var_zone = meta.zone, var_units = meta.units, scenario_label = inputs["Scenarios"].label,
                                   cvar_alpha = settings["Value-at-Risk percent"], seed = settings["Seed"],
                                   scaling_factor_cost = settings["Scaling factor cost"])
 end

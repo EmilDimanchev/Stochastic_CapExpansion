@@ -206,7 +206,7 @@ function outer_base_model(inputs::Dict, settings::Dict, cuts::CutBank, budgets::
 end
 
 # Adds cuts keep[g] of each group g (every cut when keep is nothing): for group g (alpha[g],
-# column-major over (s,f,k,b)) and its cut a + Gᵀx,
+# column-major over (ω,b)) and its cut a + Gᵀx,
 #     alpha[g] − (G/scale)ᵀ[x; x_line] >= a/scale
 # the same row add_optimality_cuts! writes. One add_cut_rows! call per group, without row names: nothing
 # tracks these rows by name, and at 16 zones naming them would take longer than the LPs.
@@ -258,7 +258,7 @@ mutable struct CoverageLP
     cuts::CutBank                  # the bank searched for violated cuts (views of shared memory on a worker)
     in_model::Vector{BitVector}    # per group: which of its cuts are rows of MP
     x::Vector{VariableRef}         # capacities, [x; x_line]
-    alpha::Vector{VariableRef}     # one per group, column-major over (s,f,k,b)
+    alpha::Vector{VariableRef}     # one per group, column-major over (ω,b)
     scale::Float64                 # "Scaling factor cost": the bank is in $, MP in $/scale
     tol::Float64                   # "Separation tolerance"
     max_rounds::Int                # "Max separation rounds"

@@ -54,7 +54,7 @@ function cx_pool_cuts(tc, p; n = 60, seed = 9)
         x = 30 .* rand(rng, CX_D)
         θ, β = toy_eval(tc, x)
         for s in 1:S
-            push!(cuts, (group = s, a = θ[s] - dot(β[:, s], x), g = β[:, s], name = "optimality_cut_Risk_Weight_0.5_$(j)_[$s,1,1,1]"))
+            push!(cuts, (group = s, a = θ[s] - dot(β[:, s], x), g = β[:, s], name = "optimality_cut_Risk_Weight_0.5_$(j)_[$s,1]"))
         end
     end
     return cuts
@@ -225,7 +225,7 @@ end
     @testset "Collection: units, order, cut names and batches" begin
         bank, tc, p = cx_bank(n = 3)
         @test parse_cut_name("optimality_cut_Random_1_Budget_2_CVaR_Cap_1_14_[3,1,1]") == ("Random_1_Budget_2_CVaR_Cap_1", 14)
-        @test parse_cut_name("optimality_cut_Risk_Weight_0.5_2_[1,1,1]") == ("Risk_Weight_0.5", 2)
+        @test parse_cut_name("optimality_cut_Risk_Weight_0.5_2_[1,1]") == ("Risk_Weight_0.5", 2)
         pool = cx_pool_cuts(tc, p; n = 2)
         input = cx_input(bank; pool_cuts = pool)
         S = length(p)
@@ -247,23 +247,23 @@ end
     @testset "Pool reader matches the master's rows" begin
         settings = load_settings(joinpath(@__DIR__, "..", "inputs", "Inputs_2z_7tech"))
         scale = settings["Scaling factor cost"]
-        S, F = 3, 2
-        bank, _, _ = cx_bank(S = S * F, n = 4)
+        N = 6      # scenarios
+        bank, _, _ = cx_bank(S = N, n = 4)
         MP = Model()
         @variable(MP, x[1:3] >= 0); @variable(MP, x_line[1:1] >= 0)
-        @variable(MP, alpha[1:S, 1:F, 1:1, 1:1] >= 0)     # one block per scenario
+        @variable(MP, alpha[1:N, 1:1] >= 0)     # one block per scenario
         pool = CutPool(settings)
         for (it, fs) in enumerate(bank)
-            θ = reshape(fs.θ ./ scale, S, F, 1, 1); β = reshape(fs.β ./ scale, 4, S, F, 1, 1)
+            θ, β = fs.θ ./ scale, fs.β ./ scale
             xp = fs.x
-            coeff(s) = (it == 4 && s == 1) ? 0 : 1      # the last solve's first scenario "failed"
-            opt = @constraint(MP, [s in 1:S, f in 1:F, k in 1:1, b in 1:1], coeff(s) * alpha[s,f,k,b] >= θ[s,f,k,b] + sum(β[r,s,f,k,b]*(x[r] - xp[r]) for r in 1:3) + β[4,s,f,k,b]*(x_line[1] - xp[4]), base_name = "optimality_cut_t_$(it)_")
+            coeff(ω) = (it == 4 && ω == 1) ? 0 : 1      # the last solve's first scenario "failed"
+            opt = @constraint(MP, [ω in 1:N, b in 1:1], coeff(ω) * alpha[ω,b] >= θ[ω] + sum(β[r,ω]*(x[r] - xp[r]) for r in 1:3) + β[4,ω]*(x_line[1] - xp[4]), base_name = "optimality_cut_t_$(it)_")
             add_cuts!(pool, Dict(name(c) => c for c in vec(opt)))
         end
         _archive!(pool, MP, [n for n in keys(pool.live) if occursin("_t_2_", n)])
         cuts, skipped = pool_optimality_cuts(pool, MP, settings)
-        @test skipped == F                      # the scenarios with s == 1 in solve 4
-        @test length(cuts) == 4 * S * F - F
+        @test skipped == 1                      # scenario 1 in solve 4
+        @test length(cuts) == 4 * N - 1
         for cut in cuts
             _, it = parse_cut_name(cut.name)
             fs = bank[it]

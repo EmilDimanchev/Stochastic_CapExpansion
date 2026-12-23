@@ -228,9 +228,7 @@ for source in ("Demand", "Gas", "Weather")
     base_settings["Scenarios"][source]["Count"] = 1
 end
 new_inputs = load_input_data(INPUTS_FOLDER, base_settings)
-new_inputs["Full Demand scenario probabilities"] = inputs["Demand scenario probabilities"]
-new_inputs["Full Gas price scenario probabilities"] = inputs["Gas price scenario probabilities"]
-new_inputs["Full Weather scenario probabilities"] = inputs["Weather scenario probabilities"]
+new_inputs["Evaluation scenarios"] = inputs["Scenarios"]
 base = joinpath(OUT, "base_mga")
 mkpath(joinpath(base, "Summary"))
 run_base_mga(SPs, new_inputs, base_settings, joinpath(base, "Cases"), joinpath(base, "Summary"); budget_multiplier = 1.2, scenario = 0)

@@ -4,15 +4,10 @@
 
 #######
 
-function evaluate_subproblems(outputs_sp::Array{Dict{String, Any}, 3}, P_s::Vector, P_f::Vector, P_k::Vector, VaR_percent::Float64)
-    S = length(P_s)
-    F = length(P_f)
-    K = length(P_k)
-
-    sp_obj_per_iter = reshape([outputs_sp[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
-    ev = sum(P_s[s]*P_f[f]*P_k[k]*sp_obj_per_iter[s,f,k] for s in 1:S, f in 1:F, k in 1:K)
-    cvar = compute_cvar(sp_obj_per_iter, P_s, P_f, P_k, VaR_percent)
-    return ev, cvar
+# Expected and CVaR operating cost of one plan, from its subproblem results (one per scenario, probabilities p)
+function evaluate_subproblems(outputs_sp::AbstractVector, p::AbstractVector, VaR_percent::Real)
+    θ = scenario_objectives(outputs_sp)
+    return expected_cost(θ, p), compute_cvar(θ, p, VaR_percent)
 end
 
 #==========================================================================================

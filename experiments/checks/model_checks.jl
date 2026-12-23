@@ -29,10 +29,6 @@ function test_capacity_bound_tightening(test_index = "cap_bound")
     settings = load_settings(inputs_folder)
     inputs = load_input_data(inputs_folder, settings)
 
-    P_s = inputs["Demand scenario probabilities"]
-    P_f = inputs["Gas price scenario probabilities"]
-    P_k = inputs["Weather scenario probabilities"]
-    S, F, K = length(P_s), length(P_f), length(P_k)
     G = inputs["Number of generation resources"]
     O = inputs["Number of storage resources"]
     R = G + O
@@ -54,11 +50,11 @@ function test_capacity_bound_tightening(test_index = "cap_bound")
     # collapsing to a bound.
     x_prev = zeros(R)
     x_prev_line = zeros(L)
-    B = size(MP[:alpha], 4)
-    cap_dual = (cost_inv .* (0.9 .+ 0.2 .* rand(R))) .* ones(R, S, F, K, B)
-    line_dual = 100 .* rand(L, S, F, K, B)
-    SP_obj = 1e6 .* (0.9 .+ 0.2 .* rand(S, F, K, B))
-    coeffs = fill(1.0, S, F, K, B)
+    dims = size(MP[:alpha])
+    cap_dual = (cost_inv .* (0.9 .+ 0.2 .* rand(R))) .* ones(R, dims...)
+    line_dual = 100 .* rand(L, dims...)
+    SP_obj = 1e6 .* (0.9 .+ 0.2 .* rand(dims...))
+    coeffs = fill(1.0, dims...)
 
     add_optimality_cuts!(MP, SP_obj, cap_dual, line_dual, x_prev, x_prev_line, coeffs, inputs, settings, 1, "boundtest")
     output = run_planning_model(MP, settings, 0.5)
@@ -159,9 +155,9 @@ function test_case_file_flag(test_index = "case_file_flag")
     outcomes(x) = reduce(hcat, [name == "price_avg" ? [2x] : [x] for name in outcome_names()])   # price sum over 2 hours
     sp(x) = Dict{String,Any}("Power price" => fill(x, 2, 1), "Outcomes by zone" => outcomes(x), "Hours" => 2.0, "Cost by zone" => [x], "Emissions by zone" => [x], "Emissions" => x,
                              "SP objective" => x, "Generation" => fill(x, 1, 2), "Load shedding" => fill(0.0, 2, 1), "Non-served energy" => 10x)
-    SPs = reshape([sp(1.0), sp(2.0)], 2, 1, 1)
-    inputs = Dict{String,Any}("Demand scenario probabilities" => probs, "Gas price scenario probabilities" => [1.0], "Weather scenario probabilities" => [1.0],
-                              "Full Demand scenario probabilities" => probs, "Full Gas price scenario probabilities" => [1.0], "Full Weather scenario probabilities" => [1.0],
+    SPs = [sp(1.0), sp(2.0)]
+    scenarios = grid_scenarios(zeros(2, 1), [4.0], probs, [1.0], [1.0])
+    inputs = Dict{String,Any}("Scenarios" => scenarios, "Evaluation scenarios" => scenarios,
                               "Number of periods" => 2, "Number of lines" => 1, "Number of zones" => 1, "Resources" => ["Gas"], "Generation resources" => ["Gas"], "Time index" => 1:2)
     results = Dict{String,Any}("MP" => Dict{String,Any}("Capacity" => [10.0], "Line expansion" => [1.0], "Inv_cost" => 5.0, "Inv cost by zone" => [5.0]),
                                "SPs" => SPs, "CVaR" => 2.0, "Expected Value" => 1.5, "SPs_eval" => SPs, "CVaR_Eval" => 2.0, "Expected Value Eval" => 1.5,
@@ -181,7 +177,7 @@ function test_case_file_flag(test_index = "case_file_flag")
     @assert dfs_off[2][1, "Price_by_zone_baseZone1"] ≈ sum(probs .* [1.0, 2.0]) "the average price should be the hourly price, which is flat here"
 
     for prefix in ("NSE_D_", "NSE_Eval_D_"), s in 1:2
-        @assert dfs_off[2][1, "$(prefix)$(s)_F_1_W_1"] == SPs[s,1,1]["Non-served energy"] "$(prefix)$(s)_F_1_W_1 should hold its scenario's NSE"
+        @assert dfs_off[2][1, "$(prefix)$(s)_F_1_W_1"] == SPs[s]["Non-served energy"] "$(prefix)$(s)_F_1_W_1 should hold its scenario's NSE"
     end
 
     # Gradients.csv lives in the case folders, so the flag also turns it off, without touching the caller's settings
@@ -326,8 +322,7 @@ function test_design_csv_evaluation(test_index = "design_csv")
     _, X_ra, _ = read_design_csv(ra_file, inputs)
     for i in 1:3
         sp = run_all_subproblems(SPs, inputs, settings, X_ra[i][1:R], X_ra[i][R+1:end]; minimal_payload = false)
-        ev, cvar = evaluate_subproblems(sp, inputs["Demand scenario probabilities"], inputs["Gas price scenario probabilities"],
-                                        inputs["Weather scenario probabilities"], settings["Value-at-Risk percent"])
+        ev, cvar = evaluate_subproblems(sp, scenario_probabilities(inputs), settings["Value-at-Risk percent"])
         @assert isapprox(summary[i, "EV_OpCost"], ev; rtol = 1e-6) "$(done[i]): EV $(summary[i, "EV_OpCost"]) vs direct $ev"
         @assert isapprox(summary[i, "CVaR_OpCost"], cvar; rtol = 1e-6) "$(done[i]): CVaR $(summary[i, "CVaR_OpCost"]) vs direct $cvar"
     end
@@ -350,7 +345,7 @@ function test_cost_by_zone(test_index = "cost_by_zone")
         settings["CRM flag"] = crm_flag
         settings["Run settings"]["Write case files"] = true   # so the hourly series come back
         inputs = load_input_data(inputs_folder, settings)
-        SP = build_subproblem(inputs, settings, [5, 1, 1])
+        SP = build_subproblem(inputs, settings, 5)
         set_subproblem_capacity!(SP, fill(1500.0, length(inputs["Resources"])), fill(500.0, inputs["Number of lines"]))
         output = run_subproblem(SP, inputs, settings; minimal_payload = false)
 
@@ -426,7 +421,7 @@ function test_temporal_blocks(test_index = "temporal_blocks")
         @assert allequal(length.(blocks)) "blocks should all be the same length"
         @assert reduce(vcat, collect.(blocks)) == collect(1:inputs["Number of periods"]) "blocks don't cover every hour once, in order"
         SPs = build_all_subproblems(inputs, s)
-        @assert size(SPs, 4) == length(blocks)
+        @assert size(SPs, 2) == length(blocks)
         results = solve_points(SPs, s)
         max_dual_gap, max_split_gap, max_emissions_gap = 0.0, 0.0, 0.0
         for i in 1:3, I in CartesianIndices(reference[i])
@@ -436,7 +431,7 @@ function test_temporal_blocks(test_index = "temporal_blocks")
             @assert rel(a["SP objective"], b["SP objective"]) <= 1e-6 "$where_: objective $(a["SP objective"]) vs $(b["SP objective"])"
             # Zonal splits and emissions aren't unique (e.g. equally cheap flows), so only the total is exact
             @assert rel(sum(a["Cost by zone"]), a["SP objective"]) <= 1e-6 "$where_: cost by zone doesn't sum to the objective"
-            hourly_nse = sum(inputs["Period weights"][:, I[3]] .* a["Load shedding"])
+            hourly_nse = sum(inputs["Period weights"][:, inputs["Scenarios"].weather[I[1]]] .* a["Load shedding"])
             @assert rel(a["Non-served energy"], hourly_nse) <= 1e-9 "$where_: annual NSE is $(a["Non-served energy"]), hourly series sum to $hourly_nse"
             max_split_gap = max(max_split_gap, maximum(abs.(a["Cost by zone"] - b["Cost by zone"])) / max(1.0, b["SP objective"]))
             max_emissions_gap = max(max_emissions_gap, rel(a["Emissions"], b["Emissions"]))
@@ -480,7 +475,7 @@ function test_temporal_blocks(test_index = "temporal_blocks")
     # A block must start and end on period boundaries
     period_length = inputs["Set of last periods"][1]
     rejected = try
-        build_subproblem(inputs, serial, [1, 1, 1]; hours = 2:(period_length + 1))
+        build_subproblem(inputs, serial, 1; hours = 2:(period_length + 1))
         false
     catch e
         occursin("period boundaries", sprint(showerror, e))
@@ -577,12 +572,11 @@ function test_block_cuts(test_index = "block_cuts")
     settings["Subproblems per scenario"] = 5
     Ω, Ψ, scale = 0.5, settings["Value-at-Risk percent"], settings["Scaling factor cost"]
     inputs = load_input_data(folder, settings)
-    P, P_f, P_k = inputs["Demand scenario probabilities"], inputs["Gas price scenario probabilities"], inputs["Weather scenario probabilities"]
+    p = scenario_probabilities(inputs)
     R, L = length(inputs["Resources"]), inputs["Number of lines"]
     lb, ub = inputs["Capacity lower bounds"], inputs["Capacity upper bounds"]
     SPs = build_all_subproblems(inputs, settings)
-    S, F, K = scenario_dims(SPs)
-    B = size(SPs, 4)
+    N, B = size(SPs)
     rng = Xoshiro(13)
     point() = (clamp.(0.3 .* ub .* rand(rng, R), lb, ub), 300 .* rand(rng, L))
     points = [point() for _ in 1:4]
@@ -590,7 +584,7 @@ function test_block_cuts(test_index = "block_cuts")
     terms = [block_cut_terms(o) for o in outs]
     rel(a, b) = abs(a - b) / max(1.0, abs(b))
 
-    # Block tangent j at (cap, line), S × F × K × B
+    # Block tangent j at (cap, line), N × B
     tangent(t, (cj, lj), (cap, line)) = t.objective .+ dropdims(sum(t.capacity_dual .* (cap .- cj); dims = 1); dims = 1) .+
                                         dropdims(sum(t.line_dual .* (line .- lj); dims = 1); dims = 1)
 
@@ -610,8 +604,8 @@ function test_block_cuts(test_index = "block_cuts")
     end
     MP_blk, s_blk = master(B)
     MP_agg, s_agg = master(1)
-    summed(t) = (objective = sum(t.objective; dims = 4), capacity_dual = sum(t.capacity_dual; dims = 5),
-                 line_dual = sum(t.line_dual; dims = 5), coeff = minimum(t.coeff; dims = 4))
+    summed(t) = (objective = sum(t.objective; dims = 2), capacity_dual = sum(t.capacity_dual; dims = 3),
+                 line_dual = sum(t.line_dual; dims = 3), coeff = minimum(t.coeff; dims = 2))
     for j in 1:3
         cap, line = points[j]
         t, ta = terms[j], summed(terms[j])
@@ -622,11 +616,11 @@ function test_block_cuts(test_index = "block_cuts")
     # 2 and 3. Fix x at the 4th point and compare with the hand-computed reduced objectives
     cap4, line4 = points[4]
     inv4 = investment_cost(vcat(cap4, line4), inputs)[1]
-    reduced(Lest) = inv4 + Ω * sum(P[s]*P_f[f]*P_k[k]*Lest[s,f,k] for s in 1:S, f in 1:F, k in 1:K) + (1 - Ω) * compute_cvar(Lest, P, P_f, P_k, Ψ)
+    reduced(Lest) = inv4 + Ω * expected_cost(Lest, p) + (1 - Ω) * compute_cvar(Lest, p, Ψ)
     ℓ = [tangent(terms[j], points[j], points[4]) for j in 1:3]
-    L̂ = dropdims(sum(max.(0.0, reduce((a, b) -> max.(a, b), ℓ)); dims = 4); dims = 4)
-    L̃ = max.(0.0, reduce((a, b) -> max.(a, b), [dropdims(sum(l; dims = 4); dims = 4) for l in ℓ]))
-    θ4 = reshape([outs[4][s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
+    L̂ = dropdims(sum(max.(0.0, reduce((a, b) -> max.(a, b), ℓ)); dims = 2); dims = 2)
+    L̃ = max.(0.0, reduce((a, b) -> max.(a, b), [dropdims(sum(l; dims = 2); dims = 2) for l in ℓ]))
+    θ4 = scenario_objectives(outs[4])
     true4 = reduced(θ4)
     function fixed_value(MP)
         fix.(MP[:x], cap4; force = true); fix.(MP[:x_line], line4; force = true)
@@ -643,16 +637,16 @@ function test_block_cuts(test_index = "block_cuts")
     MP_link, s1 = master(1)
     MP_old, _ = master(1)
     delete.(MP_old, vec(MP_old[:cvar_tail])); unregister(MP_old, :cvar_tail)
-    @constraint(MP_old, [s in 1:S, f in 1:F, k in 1:K], MP_old[:u][s,f,k] >= -MP_old[:ζ])
+    @constraint(MP_old, [ω in 1:N], MP_old[:u][ω] >= -MP_old[:ζ])
     for j in 1:3
         cap, line = points[j]
         ta = summed(terms[j])
         add_optimality_cuts!(MP_link, ta.objective, ta.capacity_dual, ta.line_dual, cap, line, ta.coeff, inputs, s1, j, "link")
         add_optimality_cuts!(MP_old, ta.objective, ta.capacity_dual, ta.line_dual, cap, line, ta.coeff, inputs, s1, j, "old")
         lt = ta.objective ./ scale
-        @constraint(MP_old, [s in 1:S, f in 1:F, k in 1:K], MP_old[:u][s,f,k] >= lt[s,f,k,1] +
-            sum(ta.capacity_dual[r,s,f,k,1] / scale * (MP_old[:x][r] - cap[r]) for r in 1:R) +
-            sum(ta.line_dual[l,s,f,k,1] / scale * (MP_old[:x_line][l] - line[l]) for l in 1:L) - MP_old[:ζ])
+        @constraint(MP_old, [ω in 1:N], MP_old[:u][ω] >= lt[ω,1] +
+            sum(ta.capacity_dual[r,ω,1] / scale * (MP_old[:x][r] - cap[r]) for r in 1:R) +
+            sum(ta.line_dual[l,ω,1] / scale * (MP_old[:x_line][l] - line[l]) for l in 1:L) - MP_old[:ζ])
     end
     V_link, V_old = run_planning_model(MP_link, settings, Ω)["Planning objective"], run_planning_model(MP_old, settings, Ω)["Planning objective"]
     @assert rel(V_link, V_old) <= 1e-5 "one block per scenario: linked master $(V_link) vs CVaR-cut formulation $(V_old)"

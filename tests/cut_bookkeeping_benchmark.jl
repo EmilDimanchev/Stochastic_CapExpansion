@@ -14,16 +14,16 @@ cuts and isn't solved, so the solver's own time to take in or delete rows isn't 
 Usage: include("experiments/MGA_Tests.jl"); include("tests/cut_bookkeeping_benchmark.jl")
        cut_bookkeeping_benchmark()
 """
-function cut_bookkeeping_benchmark(; scenarios::NTuple{3,Int} = (5, 5, 5), n_blocks::Int = 12, n_capacities::Int = 373, n_archive::Int = 50_000, repeats::Int = 5)
+function cut_bookkeeping_benchmark(; scenarios::Int = 125, n_blocks::Int = 12, n_capacities::Int = 373, n_archive::Int = 50_000, repeats::Int = 5)
     settings = load_settings(joinpath("inputs", "Inputs_2z_7tech"))
-    n_subproblems = prod(scenarios)*n_blocks
+    n_subproblems = scenarios*n_blocks
     MP = Model()
-    @variable(MP, x[1:n_capacities]); @variable(MP, x_line[1:0]); @variable(MP, alpha[1:scenarios[1], 1:scenarios[2], 1:scenarios[3], 1:n_blocks])
+    @variable(MP, x[1:n_capacities]); @variable(MP, x_line[1:0]); @variable(MP, alpha[1:scenarios, 1:n_blocks])
     pool = CutPool(settings)
     show(label, seconds, note = "") = @printf("%-20s %8.2f ms  %s\n", label, 1000*seconds, note)
     typical(f) = (f(); median(@elapsed(f()) for _ in 1:repeats))
 
-    results = [_bench_result(n_capacities) for s in 1:scenarios[1], f in 1:scenarios[2], k in 1:scenarios[3], b in 1:n_blocks]
+    results = [_bench_result(n_capacities) for ω in 1:scenarios, b in 1:n_blocks]
     unpack() = block_cut_terms(merge_block_results(results))
     show("unpack", typical(unpack), "a round's results")
     t, x̂, iteration = unpack(), rand(n_capacities), Ref(0)
