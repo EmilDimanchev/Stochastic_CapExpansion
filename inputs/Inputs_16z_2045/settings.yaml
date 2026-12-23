@@ -1,0 +1,208 @@
+Results folder path: <results_path>
+Solver: HiGHS
+
+Write all scenarios flag: true # If true and "Write case files" is on, writes the per-scenario time series (generation/price/nse.csv)
+Per-scenario Summary columns: false # true: add a column to the Summary for every scenario's op cost, emissions and NSE, and every scenario and zone's price. Those are in the outcome file anyway ("Outcome export settings"), and at 16 zones the columns made the Summary 125 MB
+# Risk
+Risk aversion flag: false
+Risk aversion weight: 0.5
+Value-at-Risk percent: 0.05
+Risk sharing flag: false
+
+# Policy instruments
+Investment tax credits flag: false
+Production tax credits flag: false
+Standard flag: false
+Carbon cap flag: false
+Carbon tax flag: false
+# Policy parameters
+# Investment tax credits
+Endogenous tax credits flag: false
+Tax credits: [0, 0, 0, 0, 0]
+# Production tax credit
+Production credits: [0, 0, 0, 0]
+# CES
+Standard mandate: 0.80
+# Carbon tax 
+Carbon tax: 0
+# Cap and trade
+Carbon cap: 25000
+Contracts: false
+Search equilibria: false
+
+# CRM
+CRM flag: false # off in the GenX case; margins below are its values
+
+Scaling factor cost: 1e5
+Scaling factor demand: 1
+Convergence tolerance: 0.00001
+Max iterations: 300 # Benders iterations per solve (each anchor, MGA vector, cap); a solve still above Convergence tolerance after this many errors
+Log style: "laptop" # "laptop": full detail for every Benders iteration. "della": timestamped and flushed; one ITER| line per iteration, one SOLVE| line per solve, phase banners (src/results/Run_log.jl)
+
+Cost of nonserved energy: [2000.0,1800.0,1100.0,400.0]
+Max nse: [0.933,0.04,0.024,0.003]
+
+# Master problem: how the Benders master (investment) problem is solved and stabilized
+Master problem settings: # read through master_settings(settings), src/settings/load_settings.jl
+  Threads: 0 # Gurobi Threads for every master solve (0: Gurobi's default, every logical core it sees on the node, not the job's allocation). Set to the job's cores on Della; master and subproblem rounds never overlap
+  Regularization flag: true
+  Regularization strategy: "Level Set" # the only strategy: a level-set solve stabilizes each master iterate
+  LB stall limit: 10 # iterations in a row without LB improvement before regularization is turned off for the rest of that solve
+  LB stall tolerance: 1.0e-6 # an iteration counts toward the stall limit when LB improves by at most this fraction of |LB|
+  MGA masters: 1 # MGA directions solved at once. 1: on the main process, one after the other. N > 1: N extra processes, each with its own master and cut pool, taking turns on the same subproblem workers (src/model/master/parallel_masters.jl)
+  Threads per MGA master: 1 # solver threads of each of those N processes ("Threads" above is the main process's). The job needs workers + N × this many cores
+
+# Distributed Memory Parallelization
+Parallel flag: true
+Workers: 8
+Subproblem threads: 1 # Gurobi Threads per subproblem solve; each worker solves its own subproblems, so 1 keeps one thread per worker
+Cold subproblem rounds: 4 # each subproblem's first solves after it's built start from scratch instead of from the previous basis, since the first capacity points are far apart (0: always warm-start)
+Memory debug flag: false
+Warmstart debug flag: false # log simplex/barrier iteration counts after every master and subproblem solve, to check warm starts
+# Temporal decomposition: split each scenario's representative periods evenly into this many
+# subproblems (1 = one per scenario; 12 = one per week on the 16z case). Must divide the number of
+# periods, or loading the subproblems errors with the valid values. Exact, since periods don't interact.
+Subproblems per scenario: 1
+
+Seed: 1234
+Budget convergence tolerance: 0.001
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Settings groups for run_stochastic_exploration_risk_pareto (experiments/mga/run_settings.jl).
+# These are the base values; a run overrides individual keys with the driver's keyword of the
+# same name (budget_settings = Dict(...), cut_settings = Dict(...), ...). Unknown keys error.
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Run settings: # MGA vectors, output naming, evaluation SPs and diagnostics
+  MGA vectors: 2 # number of MGA directions explored after the risk-weight anchors
+  Vector type: "random" # how directions are drawn: "random" or "min/max"
+  Capacity exploration: true # false: anchors only, no MGA vectors
+  Summary name: "new_setup" # Summary_<name>.csv
+  Write case files: false # false: skip the per-case folders (Convergence.csv, time series, Gradients.csv). Summary files and the cut export ("Export cuts") are unaffected
+  Vector set: null # runtime only: explicit list of directions (null -> generate from Vector type)
+  Eval SPs: null # runtime only: evaluation subproblems to score each final solve on
+  Run log: null # runtime only: Vector to collect per-run diagnostics (see log_run!)
+
+Budget settings: # budget constraint used during capacity exploration, and its tightening schedule
+  Budget type: "Transformed" # "Transformed" or "Box"
+  Budget offset: 1.0 # Transformed: added to the loosest budget
+  Budget multiplier: 1.10 # Box: scales the EV-optimal System Expected cost
+  Tighten budget: false # Transformed only: step the budget down per MGA vector
+  Tighten step size: 0.1
+  Floor offset: 0.01 # tightest budget = min transformed anchor cost + this
+
+Cap settings: # extra caps on one metric (System Expected = Inv+EV / System CVaR = Inv+CVaR) at selected tightening levels
+  Cap wings: true # only active when tightening a Transformed budget
+  Number of caps: 2 # max caps per wing per level
+  Cap levels: [1] # tightening levels at which caps are run
+
+Mapping settings: # records every Benders iterate within the gap threshold (Summary rows <label>_iter_<k>)
+  Mapping: false
+  Mapping gap threshold: 0.2 # iterates with gap at or below this are recorded
+
+Sampling settings: # portfolios evaluated after exploration, labelled by subproblem solves only. The RNG seed is Seed above.
+  Method: "None" # "None" or "GridFill" (cost-space gap filling)
+  Samples: 2 # portfolios to evaluate (GridFill: upper limit; it stops early once no empty cell is left)
+  Batch size: 64 # solves per select -> evaluate round; solved points feed the next round
+  Candidates: 30 # candidates kept per cell
+  Write gradients: false # also write per-solve Gradients.csv files to disk
+  GridFill: # src/model/sampling/gridfill_*.jl. Grid over (c_hat, v_hat) = anchor-normalised (Inv + EV, Inv + CVaR);
+    # each empty cell is targeted with barycentric blends of three solved points, aimed with the cut bracket (see Aim fraction).
+    Cell size: 0.025 # cell edge in (c_hat, v_hat)
+    Delta cap: 1.1 # only cells with c_hat + v_hat at or below this (the near-optimal region)
+    Per cell: "auto" # samples per cell: an integer cap, or "auto" to fill in layers (1 per reachable cell, then 2, ...) until Samples is spent
+    Max misses: 3 # misses (sample landed elsewhere or failed, or a round with no candidate while the cell is empty) before a target cell is exhausted; cumulative, not reset by a hit
+    Max dry rounds: 3 # rounds with no candidate before a cell already holding samples is parked until the next layer
+    Aim fraction: [0.10, 0.13] # aim with LB + f * (UB - LB) of the op-cost bracket: [EV, CVaR], or one number for both (0.5 = midpoint)
+    Aim margin: 0.2 # aims are drawn from 0.1 to (1 - this) of the cell's width on each axis, away from the top and right edges
+    Frontier depth: 1.0 # after the run, unreached cells less than this many cells from the hull's lower edge are labelled frontier and left out of adjusted coverage
+    Boundary margin: 0.0 # drop target cells less than this many cells from the hull's lower edge before sampling (0 = off)
+  Board calibration: # src/model/sampling/board_calibration.jl. After GridFill: blends of the evaluated plans picked as the planner board picks them
+    # (an LP over blend weights: least cost under 1-3 random limits on the blend's estimated outcomes), each solved exactly and written as
+    # BoardCal_<k> rows (Source = "BoardCal", Parents/Weights) and outcome entries, with their designs in Summary/boardcal_designs_<Summary name>.csv.
+    # Needs "Export outcomes" on. The board refits its blend corrections on these.
+    Blends: 0 # distinct blends of two or more plans to solve (0 = off)
+    Max tries per blend: 6 # stop after this many random designs per blend asked for (infeasible, single-plan and repeated designs are dropped)
+    Objectives: {Expected cost: 0.25, Cost score: 0.30, Bad-year cost: 0.10, Regret: 0.15, Emissions: 0.20} # relative weights of the design objectives
+    Risk weights: [0.1, 0.3, 0.5, 0.7, 0.9] # of the Cost score objective, drawn uniformly
+    Cost tolerance: [1, 5] # percent above the best plan's cost score; a whole number drawn uniformly from this range
+    Limits per design: [1, 3] # drawn uniformly
+    Limit groups: {System: 0.25, Zonal: 0.25, Generation: 0.15, Generation by zone: 0.10, Wind and hydro by zone: 0.10, Capacity: 0.15} # relative weights
+
+Cut settings: # cut pool, see src/model/benders/cut_pool.jl
+  Cuts retained per subproblem: 333 # memory cap on live + archived cuts, × the number of subproblems (S·F·K·B; each iteration adds one cut per subproblem, so this is roughly iterations of history), applied at each new risk weight / MGA vector. Lower than 2z: 16z cuts are ~25x wider (373 capacity variables), so 333 keeps about today's 500k cuts at 12 subproblems per scenario
+  Trim rule: "recent_binding" # which cuts survive the cap: "recent_binding" or "earliest"
+  Prune window: {Anchor: 8, Budget: 2, EV cap: 2, CVaR cap: 3} # iterations without binding before a live cut is archived, per solve type
+  Binding tolerance: 1.0e-6 # a cut whose MP dual is at least this counts as binding
+  Separation tolerance: 1.0e-6 # relative violation (over max(1,|rhs|)) at which an archived cut is restored
+  Cuts per round per subproblem: 4 # most-violated archived cuts restored per separation round, × the number of subproblems
+  Max rounds: 5 # separation rounds per MP solve before the sub-problems run
+  Seed scope: "last solve" # cuts live at the start of each solve: "group" (every cut that bound in this MGA vector so far, or in the previous vector for its first solve; all anchors are one group), "last solve" (only the cuts binding at the previous solve's final master solve), "none" (no cuts; separation restores them)
+
+Outcome export settings: # results by plan, scenario and zone, see src/results/Write_outcomes.jl
+  Export outcomes: true # write Summary/outcomes_<Summary name>.h5
+  Generation by scenario: false # also keep each generator's annual MWh in every scenario, not just its expected value (~400 MB before compression at 16 zones)
+
+Cut export settings: # pruned cut archive for the Grid Options Explorer, see src/results/Export_cuts.jl
+  Export cuts: true # true: write Summary/cut_archive_<Summary name>.h5 at the end of the run
+  Distillation: "planes" # "planes": one plane per scenario and plan, the sum of each block's best cut there (small and fast; the loss between plans is measured and reported, not bounded).
+                         # "cuts": prune the cuts until the gap tolerance holds. The blend, repair, gap, near-active and duplicate settings below are for "cuts"
+                         # ("Held-out blends" and the parent counts also set where the planes' loss is measured).
+  3-parent blends: 14000 # probe points: Dirichlet(1,1,1) blends of three solved plans, as GridFill builds
+  2-parent blends: 4000
+  Sparse blends: 2000 # probe points: blends of 2 to "Max sparse parents" plans
+  Max sparse parents: 10
+  Held-out blends: 20000 # fresh blends per coverage check, not used to choose cuts
+  Max repair rounds: 40
+  Clean rounds required: 5 # stop repairing after this many held-out sets in a row expose no gap
+  Gap tolerance: 1.0e-4 # stop repairing when (full max - pruned max) / |full max| is below this at every held-out blend
+  Near-active tolerance: 1.0e-5 # also keep cuts within this relative distance of the max at a probe. Larger keeps MORE cuts.
+  Duplicate tolerance: 1.0e-8 # cuts equal after normalization and rounding to this are duplicates
+  Float32 tolerance: 1.0e-5 # max relative LB change at any plan from storing beta and x as Float32, else Float64
+  Validity tolerance: 1.0e-6 # a cut may exceed a plan's solved op cost by this relative amount before it is reported
+  Sparse density threshold: 0.3 # store beta as CSR below this density
+  Target MB: 400 # "planes": warn above this. "cuts": shrink above this by dropping near-active cuts, then halving the probes, then loosening the gap tolerance.
+                 # At 16 zones pruning keeps most cuts: the first Della export kept 3.95M of 4.54M (3.5 GB) after every step, about 3 h of pruning.
+  Hard cap MB: 4000 # above this after every shrink step, no file is written (never truncated)
+  Save raw copy: false # true: keep Summary/cut_archive_<Summary name>_raw.jls during the export for export_cut_archive_from_raw.
+                       # About 14 GB at 16 zones, which with the candidate files went over the Della home quota.
+
+# Real, for every technology: about NREL ATB's value without tax credits
+Discount rate: 0.043
+# Scenarios.csv lists the scenarios. To run only some of them, give their numbers: Scenarios: {Subset: [1, 2, 3]}
+Scenarios: {}
+"CRM zones":
+  Margin:
+    - 0.169
+    - 0.143
+    - 0.179
+    - 0.179
+    - 0.179
+    - 0.161
+    - 0.15
+    - 0.15
+    - 0.149
+    - 0.15
+    - 0.16
+    - 0.15
+    - 0.15
+    - 0.102
+    - 0.1375
+    - 0.161
+  Penalty:
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0
+    - 5000.0

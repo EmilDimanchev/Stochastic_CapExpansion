@@ -9,7 +9,7 @@ Single-scenario optima: the least-cost plan if one scenario ω were certain,
 with Inv the investment cost and θ_ω the operating cost in scenario ω, and how many plans of a saved
 run fall outside each scenario's near-optimal set {x : Inv(x) + θ_ω(x) <= (1 + ε)·C*(ω)}.
 
-  Solving     single_scenario_inputs   the inputs with one scenario left
+  Solving     select_scenarios         the inputs with one scenario left
               solve_single_scenario    one scenario: builds its models, checks them, runs Benders
               solve_single_scenarios   all of them, one scenario per worker, each result in its own file
   Reference   read_reference           what is known from the saved run: for each scenario a lower bound on
@@ -23,44 +23,12 @@ The workers include this file too (load_model_code!), so it only uses functions 
 
 ==============================#
 
-#---- One scenario's inputs and settings -----------------------------------------------------
+#---- Scenarios and settings -------------------------------------------------------------------
 
-# Every scenario as (label, s, f, k, probability), demand varying fastest: the order of
-# scenario_probabilities(inputs) and of scenarios/label in the outcome file
-function scenario_table(inputs::Dict)
-    S, F, K = inputs["Number of demand scenarios"], inputs["Number of gas price scenarios"], inputs["Number of weather scenarios"]
-    levels = vec([(s, f, k) for s in 1:S, f in 1:F, k in 1:K])
-    return [(label = "D_$(s)_F_$(f)_W_$(k)", s = s, f = f, k = k, probability = p)
-            for ((s, f, k), p) in zip(levels, scenario_probabilities(inputs))]
-end
-
-"""
-    single_scenario_inputs(inputs, s, f, k)
-
-A copy of `inputs` holding only demand scenario s, gas scenario f and weather scenario k, with
-probability 1. Setting the scenario "Count"s to 1 doesn't do this: it gives the mean demand and gas price
-and the most central weather year, which are not scenarios of the full set.
-
-`inputs` isn't changed. Entries that don't depend on the scenario are shared with it, not copied.
-"""
-function single_scenario_inputs(inputs::Dict, s::Int, f::Int, k::Int)
-    one = copy(inputs)
-    # [k] rather than k keeps the scenario dimension, with length 1
-    one["Demand"] = inputs["Demand"][:, :, [k]]                                      # T × Z × K
-    one["Generation availability"] = inputs["Generation availability"][:, :, [k]]    # T × G × K
-    one["Period weights"] = inputs["Period weights"][:, [k]]                         # T × K
-    one["Variable costs"] = inputs["Variable costs"][:, [f]]                         # G × F
-    one["Demand adders"] = inputs["Demand adders"][[s], :]                           # S × Z
-    for (uncertainty, name, i) in (("Demand", "demand", s), ("Gas price", "gas price", f), ("Weather", "weather", k))
-        one["$uncertainty scenario probabilities"] = [1.0]
-        one["Number of $name scenarios"] = 1
-    end
-    selection = inputs["Scenario selection"]
-    one["Scenario selection"] = Dict(name => Dict("Values" => selection[name]["Values"][[i]], "Probabilities" => [1.0])
-                                     for (name, i) in (("Demand", s), ("Gas", f), ("Weather", k)))
-    one["Scenario selection"]["Weather"]["Source files"] = selection["Weather"]["Source files"][[k]]
-    return one
-end
+# Every scenario as (label, index, probability), in the order of the scenario table and of scenarios/label in
+# the outcome file
+scenario_table(inputs::Dict) = [(label = label, index = ω, probability = p)
+                                for (ω, (label, p)) in enumerate(zip(inputs["Scenarios"].label, inputs["Scenarios"].p))]
 
 # The settings of one scenario's solve: the run's own, but on one process with one thread. Every worker
 # has its own master here, so "Threads" from settings_della.yaml would start 32 threads on each of them.
@@ -87,7 +55,7 @@ end
 """
     solve_single_scenario(label, inputs, settings, reference)
 
-Solves min Inv(x) + θ(x) by Benders for the only scenario in `inputs` (single_scenario_inputs), named
+Solves min Inv(x) + θ(x) by Benders for the only scenario in `inputs` (select_scenarios), named
 `label`. `reference` is what the saved run says about this scenario (an entry of read_reference), or
 nothing to skip the checks:
 
@@ -216,7 +184,7 @@ function solve_single_scenarios(inputs::Dict, settings::Dict, folder::String; re
     parallel = settings["Parallel flag"]
     worker_settings = single_scenario_settings(settings)
     make_job(scenario) = (scenario = scenario,
-        inputs = single_scenario_inputs(inputs, scenario.s, scenario.f, scenario.k),
+        inputs = select_scenarios(inputs, [scenario.index]),
         settings = worker_settings,
         reference = reference === nothing ? nothing : reference[scenario.label],
         path = abspath(scenario_result_path(folder, scenario.label)),

@@ -1,0 +1,27 @@
+# How Scenarios.csv is drawn: write_joint_scenarios("inputs/Inputs_16z_2045") in src/inputs/Draw_scenarios.jl.
+# Change a value here and rerun it to get a new set. Another seed gives another, equally valid set.
+Count: 125
+Seed: 2045
+History folder: Scenario_history_16z # next to this case's folder: past gas prices and electricity use by state
+Demand:
+  # National TWh, losses included: Shift + Scale*exp(Sigma*z), z standard normal. Median 5,800; 5th and 95th percentiles 5,200 and 6,900
+  Shift: 4480.0
+  Scale: 1320.0
+  Sigma: 0.37
+  Cut: [0.01, 0.99] # percentiles kept
+  # Standard deviation of the log of a zone's share of national demand, before shares are rescaled to sum to 1. Independent between zones.
+  # Shares moved by 0.109 (root mean square over zones) from 2010 to 2024, the longest change in the history file. NREL's and AEO's
+  # 2045 shares differ by a similar amount (0.10-0.14)
+  Share sigma: 0.11
+Gas:
+  # Henry Hub, 2025$/MMBtu: Median*exp(Sigma*z)
+  Median: 5.0
+  Sigma: 0.43
+  Cut: [0.01, 0.99]
+  # A zone's price = Henry Hub + its fixed difference (GAS_DIFFERENCES_2045, Convert_powergenome.jl) + a deviation that averages zero.
+  # Deviations have the spread and correlation of past yearly differences between a state's power-plant gas price and Henry Hub
+  Skip years: [2021] # one freeze week set the year's average in Texas
+  Correlation weight: 0.5 # weight on the measured correlations, the rest on none: they come from 15 years at most
+  Lowest share: 0.5 # a deviation can't take a zone's price below this share of its price without one
+  # State whose history each zone uses: one at least partly in the zone, except MISS, which borrows Texas because EIA withholds most years for LA, AR and MS
+  State: {CA: CA, ISNE: MA, MISC: IL, MISS: TX, MISW: IA, NWPP: ID, NYCW: NY, NYUP: NY, PJM: VA, SOU: FL, SPP: KS, SRCA: NC, SRCE: TN, SRSG: AZ, TRE: TX, WECCC: NV}

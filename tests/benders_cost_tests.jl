@@ -15,16 +15,16 @@ using Random
 
 @testset "Benders cost formulas" begin
     rng = Xoshiro(7)
-    for (S, F, K) in ((1, 1, 1), (3, 2, 4), (5, 5, 5), (2, 1, 3))
-        P, P_f, P_k = normalize(rand(rng, S), 1), normalize(rand(rng, F), 1), normalize(rand(rng, K), 1)
-        outputs = [Dict("SP objective" => 1e9 * rand(rng)) for s in 1:S, f in 1:F, k in 1:K]
-        θ = scenario_objectives(outputs, S, F, K)
-        @test θ == reshape([outputs[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K], (S, F, K))
+    for N in (1, 6, 24, 125)
+        p = normalize(rand(rng, N), 1)
+        outputs = [Dict("SP objective" => 1e9 * rand(rng)) for ω in 1:N]
+        θ = scenario_objectives(outputs)
+        @test θ == [outputs[ω]["SP objective"] for ω in 1:N]
         # === compares the Float64 bits
-        @test expected_cost(θ, P, P_f, P_k) === sum(P[s]*P_f[f]*P_k[k]*outputs[s,f,k]["SP objective"] for s in 1:S, f in 1:F, k in 1:K)
+        @test expected_cost(θ, p) === sum(p[ω]*outputs[ω]["SP objective"] for ω in 1:N)
 
         scale, w = 1e5, rand(rng)
-        ev, cvar, inv = expected_cost(θ, P, P_f, P_k)/scale, compute_cvar(θ, P, P_f, P_k, 0.05)/scale, 1e4 * rand(rng)
+        ev, cvar, inv = expected_cost(θ, p)/scale, compute_cvar(θ, p, 0.05)/scale, 1e4 * rand(rng)
         @test risk_weighted_cost(inv, ev, cvar, w) === w*ev + (1-w)*cvar + inv
 
         out = Dict("Expected alpha" => 1e9 * rand(rng), "CVaR term" => 2e9 * rand(rng), "Inv_cost" => 3e9 * rand(rng))

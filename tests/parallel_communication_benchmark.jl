@@ -50,7 +50,7 @@ end
 
 # What a worker returns for one subproblem in a Benders iteration (write_subproblem_results, minimal payload)
 _bench_result(d) = Dict{String,Any}("coeff" => 1, "SP objective" => 1e9*rand(), "capacity dual" => -1e4 .* rand(d), "line dual" => Float64[])
-_bench_packet(n, d, n_sub) = CutPacket(rand(n*d), rand(1:n_sub, n), ones(n), rand(n), ["optimality_cut_bench_$(i)_[1,1,1,1]" for i in 1:n],
+_bench_packet(n, d, n_sub) = CutPacket(rand(n*d), rand(1:n_sub, n), ones(n), rand(n), ["optimality_cut_bench_$(i)_[1,1]" for i in 1:n],
                                                         fill((1, 1), n), Tuple{String,Int}[], 0, 1)
 
 const _BENCH_STORE = Ref{Any}(nothing)

@@ -41,10 +41,8 @@ function monolithic_size(folder::String; profile::Union{Nothing,String} = nothin
     settings["Parallel flag"] = false
     settings["Subproblems per scenario"] = 1
     inputs = load_input_data(folder, settings)
-    S = inputs["Number of demand scenarios"]
-    F = inputs["Number of gas price scenarios"]
-    K = inputs["Number of weather scenarios"]
-    N = S * F * K
+    weather = inputs["Scenarios"].weather
+    N = length(weather)
     R = inputs["Number of generation resources"] + inputs["Number of storage resources"]
     L = inputs["Number of lines"]
 
@@ -55,13 +53,14 @@ function monolithic_size(folder::String; profile::Union{Nothing,String} = nothin
     fixed_capacities = count(is_fixed, MP[:x])
     MP = nothing
 
-    sizes = Dict{NTuple{3,Int},NTuple{2,Int}}()
+    sizes = Dict{Int,NTuple{2,Int}}()
     sp_nonzeros = 0
-    for (s, f, k) in unique(vcat([(1, 1, k) for k in 1:K], [(S, F, 1), (S, 1, K), (1, F, K)]))
-        SP = build_subproblem(inputs, settings, [s, f, k])
-        sizes[(s, f, k)] = (num_variables(SP) - R - L, _matrix_rows(SP) + _capacity_limit_size(SP).rows)
-        if (s, f) == (1, 1)
-            sp_nonzeros += (_matrix_nonzeros(SP) + _capacity_limit_size(SP).nonzeros) * S * F # SP coefficients on x, x_line stay: they link to the master
+    first_of_year = [findfirst(==(k), weather) for k in unique(weather)]     # nonzeros differ between weather years only
+    for ω in unique(vcat(first_of_year, N))
+        SP = build_subproblem(inputs, settings, ω)
+        sizes[ω] = (num_variables(SP) - R - L, _matrix_rows(SP) + _capacity_limit_size(SP).rows)
+        if ω in first_of_year
+            sp_nonzeros += (_matrix_nonzeros(SP) + _capacity_limit_size(SP).nonzeros) * count(==(weather[ω]), weather) # SP coefficients on x, x_line stay: they link to the master
         end
         SP = nothing
         GC.gc()
@@ -71,7 +70,7 @@ function monolithic_size(folder::String; profile::Union{Nothing,String} = nothin
 
     total_vars = master_vars + N * sp_vars
     total_rows = master_rows + N * sp_rows
-    result = (folder = folder, scenarios = N, S = S, F = F, K = K, hours = inputs["Number of periods"],
+    result = (folder = folder, scenarios = N, hours = inputs["Number of periods"],
         capacities = R, fixed_capacities = fixed_capacities, lines = L,
         master_vars = master_vars, master_rows = master_rows,
         sp_vars = sp_vars, sp_rows = sp_rows,
@@ -82,7 +81,7 @@ function monolithic_size(folder::String; profile::Union{Nothing,String} = nothin
     if verbose
         col(n) = lpad(n, 14)
         println("\n=== Monolithic size: $(folder)")
-        println("Scenarios $N (S=$S, F=$F, K=$K), $(result.hours) hours each; $R capacities ($fixed_capacities fixed), $L lines")
+        println("$(describe_scenarios(inputs["Scenarios"])), $(result.hours) hours each; $R capacities ($fixed_capacities fixed), $L lines")
         println("Master (no alpha):  $(col(master_vars)) vars $(col(master_rows)) rows")
         println("Per scenario:       $(col(sp_vars)) vars $(col(sp_rows)) rows")
         println("Monolithic:         $(col(total_vars)) vars $(col(total_rows)) rows $(col(result.total_nonzeros)) nonzeros")

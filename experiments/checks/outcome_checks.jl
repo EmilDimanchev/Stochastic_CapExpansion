@@ -25,19 +25,18 @@ function _outcome_check_setup(; crm_flag = true, n_blocks = 1, with_series = tru
     return inputs, settings
 end
 
-# The metrics of scenario I = (s, f, k), recomputed from the hourly series
-function _outcomes_from_hourly(output, inputs, settings, I)
-    s, f, k = Tuple(I)
-    w = inputs["Period weights"][:, k]
+# The metrics of scenario ω, recomputed from the hourly series
+function _outcomes_from_hourly(output, inputs, settings, ω)
+    w = inputs["Period weights"][:, inputs["Scenarios"].weather[ω]]
     G, Z = inputs["Number of generation resources"], inputs["Number of zones"]
     zone_of = [findfirst(==(1), inputs["Resource zone map"][g, :]) for g in 1:G]
     zone_total(hourly) = [sum(w[t]*hourly[t, z] for t in eachindex(w)) for z in 1:Z]
-    demand = inputs["Demand"][:, :, k] .+ inputs["Demand adders"][s, :]'
+    demand = scenario_demand(inputs, ω)
     unserved, price, generation = output["Load shedding"], output["Power price"], output["Generation"]
     annual_generation = generation * w
     by_zone(per_generator) = [sum(per_generator[zone_of .== z]) for z in 1:Z]
     return (annual_generation = annual_generation,
-            generation_cost = by_zone(annual_generation .* inputs["Variable costs"][:, f]),
+            generation_cost = by_zone(annual_generation .* inputs["Variable costs"][:, ω]),
             crm_slack_cost = haskey(output, "CRM slack") ? zone_total(output["CRM slack"]) .* inputs["CRM Price Cap"] : zeros(Z),
             unserved = zone_total(unserved),
             price_avg = zone_total(price) ./ sum(w),
@@ -62,11 +61,11 @@ function test_outcomes(test_index = "outcomes")
         capacity = scale .* [zone_1[r] ? 1500.0 : 400.0 for r in 1:R]
         results = run_all_subproblems(SPs, inputs, settings, capacity, fill(500.0, L); minimal_payload = false)
         price_gap = 0.0
-        for I in CartesianIndices(results)
-            o = results[I]
-            hourly = _outcomes_from_hourly(o, inputs, settings, I)
+        for ω in eachindex(results)
+            o = results[ω]
+            hourly = _outcomes_from_hourly(o, inputs, settings, ω)
             got = NamedTuple(Symbol(name) => zonal_outcome(o, name) for name in outcome_names())
-            say(text) = "Scale $scale, CRM $crm_flag, $n_blocks block(s), scenario $(Tuple(I)): $text"
+            say(text) = "Scale $scale, CRM $crm_flag, $n_blocks block(s), scenario $ω: $text"
 
             @assert close_to(sum(got.op_cost), o["SP objective"]) say("op_cost doesn't sum to the objective")
             @assert close_to(got.op_cost, hourly.generation_cost .+ got.nse_cost .+ got.crm_slack_cost) say("op_cost isn't the sum of its parts")
@@ -85,7 +84,7 @@ function test_outcomes(test_index = "outcomes")
             @assert o["Hours"] ≈ sum(hourly.w) say("Hours")
             # The zone's energy adds up: what isn't generated, imported or shed is storage losses
             generated = [sum(hourly.annual_generation[g] for g in eachindex(hourly.annual_generation) if inputs["Resource zone map"][g, z] == 1) for z in 1:inputs["Number of zones"]]
-            demand = vec(sum(hourly.w .* (inputs["Demand"][:, :, I[3]] .+ inputs["Demand adders"][I[1], :]'); dims = 1))
+            demand = vec(sum(hourly.w .* scenario_demand(inputs, ω); dims = 1))
             losses = generated .+ got.net_imports .+ hourly.unserved .- demand
             @assert all(losses .>= -1e-6 .* demand) say("a zone uses more energy than it has")
             price_gap = max(price_gap, maximum(abs.(hourly.price_avg ./ hourly.plain_mean_price .- 1)))
@@ -116,14 +115,14 @@ end
 # Writer, parts and merge with hand-made results, so every number in the file is known
 function test_outcome_file(test_index = "outcome_file")
     inputs, settings = _outcome_check_setup(with_series = false)
-    S, F, K = length(inputs["Demand scenario probabilities"]), length(inputs["Gas price scenario probabilities"]), length(inputs["Weather scenario probabilities"])
+    S, F, K = 3, 1, 2      # demand, gas and weather scenarios (_outcome_check_setup)
     Z, M, G = inputs["Number of zones"], length(OUTCOME_METRICS), inputs["Number of generation resources"]
     R, L = length(inputs["Resources"]), inputs["Number of lines"]
     hours = 8736.0
     price = outcome_column("price_avg")
     value(n, s, f, k, z, m) = 1000n + 100s + 30f + 10k + z + m/100   # different everywhere
     function plan_outputs(n)
-        map(CartesianIndices((S, F, K))) do I
+        map(vec(CartesianIndices((S, F, K)))) do I
             s, f, k = Tuple(I)
             zonal = [value(n, s, f, k, z, m) * (m == price ? hours : 1) for z in 1:Z, m in 1:M]
             Dict{String,Any}("Outcomes by zone" => zonal, "Hours" => hours, "Annual generation" => [n + 10s + g for g in 1:G], "coeff" => n == 3 ? 0 : 1)
@@ -155,7 +154,7 @@ function test_outcome_file(test_index = "outcome_file")
             @assert read(file["scenarios/demand_level"])[1:3] == [1, 2, 3] && read(file["scenarios/weather_level"])[[1, end]] == [1, K]
             demand = read(file["scenarios/demand_mwh"])
             @assert size(demand) == (Z, S*F*K)
-            @assert demand[1, 2] - demand[1, 1] ≈ sum(inputs["Period weights"][:, 1]) * (inputs["Demand adders"][2, 1] - inputs["Demand adders"][1, 1])
+            @assert demand[1, 2] - demand[1, 1] ≈ sum(inputs["Period weights"][:, 1]) * (inputs["Scenarios"].demand_block[1, 2] - inputs["Scenarios"].demand_block[1, 1])
             # Investment cost from the file, in total and by zone
             cost, zones = read(file["vars/investment_cost_per_mw"]), read(file["vars/zone"])
             total, by_zone = investment_cost(x(2), inputs)

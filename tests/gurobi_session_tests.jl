@@ -28,7 +28,7 @@ isdefined(Main, :run_stochastic_exploration_risk_pareto) || include(joinpath(@__
             settings = merge(load_settings(folder), Dict("Solver" => "HiGHS", "Parallel flag" => false))
             inputs = load_input_data(folder, settings)
             build_planning_model(inputs, settings)
-            build_subproblem(inputs, settings, [1, 1, 1])
+            build_subproblem(inputs, settings, 1)
             @test GUROBI_SESSION[] === nothing
 
             GUROBI_SESSION[] = session = Gurobi.Env(started = false)   # unstarted: needs no license

@@ -1,0 +1,23 @@
+# Della values for this case, laid over settings.yaml (load_settings(folder; profile = "della")). Every Della run on
+# this case takes its values from here; run scripts in experiments/Della_experiments shouldn't repeat or replace them.
+Workers: 64
+"Convergence tolerance": 0.001
+"Subproblems per scenario": 12 # one per representative week
+"Run settings":
+  "MGA vectors": 50
+"Cap settings":
+  "Cap levels": [1, 3]
+"Sampling settings":
+  Samples: 1000 # the dashboard's estimates barely improve beyond this (tested up to 2,000 on the Dec 10, 2026 run)
+  "Board calibration":
+    Blends: 500 # board-style calibration blends for the planner board (~8 batches of 64 solves)
+"Cut settings":
+  "Cuts retained per subproblem": 333
+"Cut export settings":
+  "Export cuts": true
+Solver: "Gurobi"
+Log style: "della"
+"Master problem settings":
+  Threads: 32 # the main process: anchors, and everything else outside MGA
+  "MGA masters": 2 # 1.65x faster MGA than one master, same plan quality (jobs 20047960/20047961, Dec 18, 2026)
+  "Threads per MGA master": 8 # the job needs 64 workers + 2 x 8 = 80 cores
