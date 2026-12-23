@@ -17,6 +17,7 @@ module Stochastic_CapExpansion
         "model/benders/worker_functions.jl",   # SubproblemSet
         "model/benders/cut_pool.jl",           # CutPool
         "model/benders/cut_exchange.jl",       # CutPacket, PoolSnapshot
+        "model/benders/cut_shift.jl",
         "model/benders/algorithm.jl",
         "model/benders/subproblem_outcomes.jl",
         "model/benders/worker_setup.jl",
