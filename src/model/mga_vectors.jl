@@ -61,22 +61,3 @@ function direction_queues(directions::AbstractVector{<:AbstractVector}, spread::
     cuts = round.(Int, range(0, length(order); length = n + 1))
     return [order[cuts[m]+1:cuts[m+1]] for m in 1:n]
 end
-
-"""
-    anchor_queues(weights, n)
-
-Splits the anchor risk weights into `n` chains of neighbouring weights, one per parallel master: sorted,
-then cut into `n` consecutive runs of nearly equal length. Each chain is solved from its middle outwards,
-alternating sides (the upper one first), so every solve starts from the cuts of the weights next to it.
-With 0.0, 0.1, ..., 1.0 on 2 masters: 0.3 0.2 0.4 0.1 0.5 0.0 and 0.8 0.9 0.7 1.0 0.6. Returns positions in
-`weights`.
-"""
-function anchor_queues(weights, n::Int)
-    order = sortperm(collect(weights))
-    cuts = round.(Int, range(0, length(order); length = n + 1))
-    return map(1:n) do m
-        chain = order[cuts[m]+1:cuts[m+1]]
-        middle = (length(chain) + 1) / 2
-        chain[sortperm(eachindex(chain); by = j -> (abs(j - middle), -j))]
-    end
-end
