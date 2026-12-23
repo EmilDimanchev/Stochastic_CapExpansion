@@ -621,6 +621,8 @@ function run_stochastic_exploration_risk_pareto(SPs::SubproblemSet, inputs::Dict
           " | sampling $sampling_method" * (sampling_method == "None" ? "" : " ≤ $(sampling_settings["Samples"])") *
           (board_cal === nothing ? "" : " | board calibration $(board_cal.blends)") *
           " | export cuts $(export_cuts ? "on" : "off")" * (coverage ? " | coverage measure" : "") * (mapping ? " | mapping on" : ""))
+    # With several masters, start_mga_masters logs this once they run
+    run_settings["Capacity exploration"] && n_masters > 1 || @info(processes_started_line())
 
     MP = build_planning_model(inputs, settings; risk_aversion_weight = settings["Risk aversion weight"])
 
