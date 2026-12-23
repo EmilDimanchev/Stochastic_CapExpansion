@@ -230,6 +230,11 @@ function run_header(settings::AbstractDict, inputs::AbstractDict)
            "tol $(fmt_pct(settings["Convergence tolerance"])), max $(max_benders_iterations(settings)) it | solver $(settings["Solver"]) | costs in \$B/yr"
 end
 
+# Logged once an exploration has started its last process. A process loads the source files when it starts, so
+# until then a `git pull` in the checkout would give the later processes different code from the earlier ones.
+processes_started_line(n::Integer = nprocs()) =
+    "RUN| all $n process$(n == 1 ? "" : "es") started | changing the source files no longer affects this exploration"
+
 # "12m05s" under an hour, "3h07m" from there
 function fmt_duration(seconds::Real)
     s = round(Int, seconds)

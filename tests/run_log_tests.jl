@@ -174,6 +174,7 @@ if !isdefined(Main, :RUN_LOG_E2E) || Main.RUN_LOG_E2E
             for shown in ("RUN| started", "RUN| Summary", "=== Anchors: 11 risk weights", "=== MGA vector 1/1", "=== Final summary write", "=== Done in")
                 @test occursin(shown, text)
             end
+            @test count("RUN| all 1 process started", text) == 1   # one master: logged at the start, once
 
             log = parse_run_log(path)
             @test nrow(log.solves) >= 12 # 11 anchors + at least the first budget level

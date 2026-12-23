@@ -67,9 +67,11 @@ function start_mga_masters(run::ExplorationRun, extreme_values, n_masters::Int)
     run.Eval_SPs === nothing || error("\"MGA masters\" > 1 doesn't support \"Eval SPs\".")
     # A "Run log" vector would be copied to the masters; its entries are added on this process
     settings = merge_settings_profile(run.settings, Dict("Run settings" => Dict("Run log" => nothing)))
-    return start_masters(n_masters, run.cut_pool, run.MP, run.SPs, run.inputs, settings;
-                         make_context = make_mga_context, context_args = (extreme_values,),
-                         files = joinpath.(@__DIR__, ["budget_schedules.jl", "risk_pareto.jl", "parallel_mga.jl"]))
+    masters = start_masters(n_masters, run.cut_pool, run.MP, run.SPs, run.inputs, settings;
+                            make_context = make_mga_context, context_args = (extreme_values,),
+                            files = joinpath.(@__DIR__, ["budget_schedules.jl", "risk_pareto.jl", "parallel_mga.jl"]))
+    @info(processes_started_line())
+    return masters
 end
 
 # Stage 3 on n_masters master processes: solves every direction in `vectors`, as the one-master loop does.
